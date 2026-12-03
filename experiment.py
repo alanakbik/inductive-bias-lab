@@ -18,7 +18,6 @@ from trainer import Trainer
 CORPUS = "recall"                     # a folder in data/ (generated automatically for tasks in tasks.py)
 ATTENTION = "causal"                  # "causal" or "bidirectional"
 LOSS_ON = "answers"                   # "all" = language modelling, "answers" = prefix completion (tasks only)
-OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}"
 SEED = 0                              # model initialisation and data order
 
 # model hyperparameters
@@ -38,6 +37,8 @@ WARMUP_STEPS = 500
 MIN_LR_RATIO = 0.1
 WEIGHT_DECAY = 0.1
 EVAL_EVERY = 1000                     # evaluate during training (accuracy on test sets, valid perplexity)
+
+OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_lr{LR:g}_seed{SEED}"
 
 SHOW_BATCH = False                    # print how one short window is processed, then stop
 

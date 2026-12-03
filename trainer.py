@@ -64,6 +64,7 @@ class Trainer:
         device="cuda" if torch.cuda.is_available() else "cpu",
     ):
         assert loss_on in ("all", "answers"), loss_on
+        assert warmup_steps >= 1, "warmup_steps must be at least 1"
         training_parameters = {k: v for k, v in locals().items() if k != "self"}
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "training_parameters.json"), "w") as f:
@@ -82,6 +83,15 @@ class Trainer:
             lr=lr, betas=(0.9, 0.95),
         )
 
+        # learning rate schedule: linear warmup from lr / warmup_steps up to lr,
+        # then cosine decay from lr down to min_lr_ratio * lr at the last step
+        warmup_schedule = torch.optim.lr_scheduler.LinearLR(
+            optimizer, start_factor=1 / warmup_steps, end_factor=1.0, total_iters=warmup_steps - 1)
+        cosine_schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, steps - warmup_steps), eta_min=min_lr_ratio * lr)
+        scheduler = torch.optim.lr_scheduler.SequentialLR(optimizer, [warmup_schedule, cosine_schedule],
+                                                          milestones=[warmup_steps])
+
         print(self.corpus)
         print(model)
         print(f"loss on: {loss_on} | each optimizer step: {batch_size} windows of {n} predictions, "
@@ -95,15 +105,7 @@ class Trainer:
 
         # ------------------------------------------------------------------ training loop
         for step in range(steps):
-            # learning rate: linear warmup, then cosine decay down to min_lr_ratio * lr
-            if step < warmup_steps:
-                current_lr = lr * (step + 1) / warmup_steps
-            else:
-                progress = (step - warmup_steps) / max(1, steps - warmup_steps)
-                min_lr = min_lr_ratio * lr
-                current_lr = min_lr + 0.5 * (lr - min_lr) * (1 + math.cos(math.pi * progress))
-            for group in optimizer.param_groups:
-                group["lr"] = current_lr
+            current_lr = scheduler.get_last_lr()[0]  # the learning rate used in this step
 
             # the same windows and targets for every model
             seqs, answer_flags = self.corpus.sample_sequences(batch_size, n, data_rng)  # (B, n+1) each
@@ -126,6 +128,7 @@ class Trainer:
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
+            scheduler.step()                          # move the learning rate on to the next step
 
             # ---------------------------------------------------------------- logging
             running_loss += step_loss
