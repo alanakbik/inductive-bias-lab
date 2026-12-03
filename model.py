@@ -18,15 +18,24 @@ The model, in two layers.
    type, i.e. the inductive bias, and decides how a training sequence is turned into
    predictions:
 
-       loss_sum, num_targets = lm(sequences)     # sequences: (b, n+1) raw token windows
+       loss_sum, num_targets = lm(sequences, target_mask)
+           sequences    (b, n+1) raw token windows
+           target_mask  (b, n) which next-token predictions are trained on
+                        (all: language modelling; only answers: prefix completion)
 
-       causal          one pass, lower-triangular mask, n predictions per sequence
-       bidirectional   cut into n prefixes, packed two per row, block-diagonal mask,
+       causal          one pass, lower-triangular mask, every target read off at its position
+       bidirectional   one prefix per target, packed up to two per row, block-diagonal mask,
                        the last token of every prefix predicts the next token
 
-   Both modes produce exactly the same n targets per sequence, so the trainer can treat
-   every model the same way. All training compute goes through forward(), so the model
-   also works with DDP / accelerate / torch.compile.
+   With attend_across_lines=False (document masking), every token only attends within its
+   own line, and positions restart at every line.
+
+   Both modes are trained on exactly the same targets, so the trainer can treat every
+   model the same way. All training compute goes through forward(), so the model also
+   works with DDP / accelerate / torch.compile.
+
+   Evaluation: evaluate_accuracy(lines) for tasks (exact match after "="),
+               evaluate_perplexity(lines) for held-out text.
 """
 
 import math
@@ -35,7 +44,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from corpus import EOL, PAD
+from corpus import EOL, PAD, UNK, encode_lines
 
 
 class RMSNorm(nn.Module):
@@ -153,62 +162,91 @@ class Transformer(nn.Module):
 # bidirectional packing
 # ---------------------------------------------------------------------------------------
 
-def pack_bidirectional(seqs, pad_id):
+def line_starts(tokens, eol_id):
     """
-    Turn b sequences into the prediction tasks of a bidirectional LM, packed two per row.
+    For every token, the index of the <eol> that starts its line (0 for tokens before the first
+    <eol> of the window). tokens: (B, T) -> (B, T).
+        tokens       <eol> a 4 ? a = 4 <eol> z 0 ? z = 0
+        line_starts    0   0 0 0 0 0 0   7   7 7 7 7 7 7
+    Used for document masking: tokens attend only within their own line, and positions
+    (for RoPE) count from the start of the line.
+    """
+    index = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
+    return torch.cummax(torch.where(tokens == eol_id, index, 0), dim=1).values
 
-    A sequence of n+1 tokens  x0 x1 ... xn  gives n prediction tasks:
+
+def pack_bidirectional(seqs, target_mask, prefix_start, pad_id):
+    """
+    Turn b windows into the prediction tasks of a bidirectional LM, packed at most two per row.
+
+    A window of n+1 tokens  x0 x1 ... xn  has n possible prediction tasks:
         k=1:  [x0]                -> x1
         k=2:  [x0 x1]             -> x2
         ...
         k=n:  [x0 x1 ... x(n-1)]  -> xn
-    (the causal LM gets exactly these n tasks from one forward pass over x0 ... x(n-1)).
+    (the causal LM gets all of these from ONE forward pass over x0 ... x(n-1)).
+    target_mask (b, n) says which of them are trained on (target_mask[:, k-1] for task k):
+    all of them for language modelling, only the answer tokens for prefix completion.
+    prefix_start (b, n) says where the prefix of task k begins: 0 = at the start of the window;
+    with document masking it begins at the start of its line, e.g. [x5 ... x(k-1)] -> xk.
 
-    Prefix k has k tokens, so the prefixes k and n-k together fill exactly one row of n tokens:
-        [prefix n]
-        [prefix 1 | prefix n-1]
-        [prefix 2 | prefix n-2]
-        ...
-        [prefix n/2 | padding]     (only if n is even)
-    -> n//2 + 1 rows per sequence. The prefixes contain n(n+1)/2 tokens, so at least (n+1)/2
-    rows are needed: for odd n this packing is optimal (no padding at all), for even n it
-    wastes half a row per sequence. Prefixes are only ever paired within the same sequence,
-    so splitting a batch into chunks of sequences never changes the packing.
+    Every target prefix becomes one segment of a row of n tokens. Two segments may share a row
+    if they fit, and must not see each other (block-diagonal mask, built from segment_ids).
+    Rows are planned per window: sort the prefixes by length, then repeatedly put the longest
+    remaining prefix into a new row, together with the shortest remaining one if both fit.
+    With at most two segments per row this greedy plan needs the fewest possible rows.
+    For language modelling without document masking (all n targets, all prefixes start at x0)
+        [n], [n-1 | 1], [n-2 | 2], ...        -> n//2 + 1 rows; for odd n no padding at all
+    Prefixes are only combined within the same window, so splitting a batch into chunks of
+    windows never changes the packing.
 
-    Returns, for all R = b * (n//2 + 1) rows:
+    Returns, for all R rows:
         tokens       (R, n)  the packed prefixes, padded with pad_id
         segment_ids  (R, n)  1 = first prefix in the row, 2 = second prefix, 0 = padding
         positions    (R, n)  position inside its own prefix (restarts at 0 for each prefix)
-    and, for all b * n predictions:
+    and, for every target:
         pred_row, pred_col   where to read off the prediction (= last token of the prefix)
         pred_target          the token to predict
     """
     b, n, device = seqs.shape[0], seqs.shape[1] - 1, seqs.device
 
-    # which prefix lengths share a row
-    row_plan = [[n]] + [[k, n - k] for k in range(1, (n + 1) // 2)]
-    if n % 2 == 0:
-        row_plan.append([n // 2])
+    # 1. plan the rows: (window, start and length of the first prefix, start and length of the second)
+    plan = []
+    for w in range(b):
+        ends = (target_mask[w].cpu().nonzero().flatten() + 1).tolist()        # task k: prefix ends before xk
+        starts = prefix_start[w].cpu()
+        prefixes = sorted((k - int(starts[k - 1]), int(starts[k - 1])) for k in ends)  # (length, start)
+        shortest, longest = 0, len(prefixes) - 1
+        while shortest <= longest:
+            (len1, start1), (len2, start2) = prefixes[longest], (0, 0)
+            longest -= 1
+            if shortest <= longest and len1 + prefixes[shortest][0] <= n:
+                len2, start2 = prefixes[shortest]
+                shortest += 1
+            plan.append((w, start1, len1, start2, len2))
 
-    R = b * len(row_plan)
-    tokens = torch.full((R, n), pad_id, dtype=torch.long, device=device)
-    segment_ids = torch.zeros((R, n), dtype=torch.long, device=device)
-    positions = torch.zeros((R, n), dtype=torch.long, device=device)
-    pred_row, pred_col, pred_target = [], [], []
+    # 2. build all rows from the plan at once
+    plan = torch.tensor(plan, dtype=torch.long, device=device).reshape(-1, 5)
+    row_window = plan[:, 0]
+    start1, len1, start2, len2 = (plan[:, i:i + 1] for i in range(1, 5))  # each (R, 1)
+    col = torch.arange(n, device=device)[None, :]                         # (1, n)
+    in_first = col < len1                                                 # (R, n)
+    in_second = (col >= len1) & (col < len1 + len2)                       # (R, n)
+    is_real = in_first | in_second
+    positions = torch.where(in_second, col - len1, col) * is_real         # position inside the prefix
+    source = torch.where(in_second, start2, start1) + positions           # where the token comes from
+    tokens = seqs[row_window[:, None], source].masked_fill(~is_real, pad_id)
+    segment_ids = in_first.long() + 2 * in_second.long()
 
-    for i, prefix_lengths in enumerate(row_plan):
-        rows = torch.arange(b, device=device) + i * b  # this row layout, for every sequence
-        start = 0
-        for segment, k in enumerate(prefix_lengths, start=1):
-            tokens[rows, start:start + k] = seqs[:, :k]
-            segment_ids[rows, start:start + k] = segment
-            positions[rows, start:start + k] = torch.arange(k, device=device)
-            pred_row.append(rows)
-            pred_col.append(torch.full((b,), start + k - 1, device=device))  # last token of this prefix ...
-            pred_target.append(seqs[:, k])                                    # ... predicts the token after it
-            start += k
+    # 3. the last token of every prefix predicts the token after the prefix
+    rows = torch.arange(len(plan), device=device)
+    start1, len1, start2, len2 = start1[:, 0], len1[:, 0], start2[:, 0], len2[:, 0]
+    has_second = len2 > 0
+    pred_row = torch.cat([rows, rows[has_second]])
+    pred_col = torch.cat([len1 - 1, (len1 + len2 - 1)[has_second]])
+    pred_target = torch.cat([seqs[row_window, start1 + len1], seqs[row_window, start2 + len2][has_second]])
 
-    return tokens, segment_ids, positions, torch.cat(pred_row), torch.cat(pred_col), torch.cat(pred_target)
+    return tokens, segment_ids, positions, pred_row, pred_col, pred_target
 
 
 def mask_as_text(mask, token_strings):
@@ -226,13 +264,18 @@ def mask_as_text(mask, token_strings):
 # ---------------------------------------------------------------------------------------
 
 class TransformerLM(nn.Module):
-    def __init__(self, vocab, dim=128, n_layers=4, n_heads=4, attention="causal"):
+    def __init__(self, vocab, dim=128, n_layers=4, n_heads=4, attention="causal", attend_across_lines=True):
         """
         vocab       list of tokens (id -> token), e.g. corpus.vocab
         dim, n_layers, n_heads
                     size of the Llama network
         attention   "causal" or "bidirectional": how the model looks at a sequence,
                     in training and in generation
+        attend_across_lines
+                    True:  every token can attend to all earlier lines in the window
+                           (plain language modelling over a token stream)
+                    False: document masking -- tokens only attend within their own line, and
+                           positions restart at every line (lines = examples / documents)
         """
         super().__init__()
         assert attention in ("causal", "bidirectional"), attention
@@ -241,10 +284,12 @@ class TransformerLM(nn.Module):
         self.pad_id, self.eol_id = self.stoi[PAD], self.stoi[EOL]
         self.dim, self.n_layers, self.n_heads = dim, n_layers, n_heads
         self.attention = attention
+        self.attend_across_lines = attend_across_lines
         self.network = Transformer(len(self.vocab), dim, n_layers, n_heads)
 
     @classmethod
-    def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal"):
+    def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal",
+                           attend_across_lines=True):
         """Choose the width `dim` so that the parameter count is as close as possible to target_params."""
         best_dim, best_diff = None, float("inf")
         for dim in range(2 * n_heads, 4096 + 1, 2 * n_heads):  # head_dim must be even for RoPE
@@ -252,14 +297,17 @@ class TransformerLM(nn.Module):
                 n = sum(p.numel() for p in Transformer(len(vocab), dim, n_layers, n_heads).parameters())
             if abs(n - target_params) < best_diff:
                 best_dim, best_diff = dim, abs(n - target_params)
-        return cls(vocab, best_dim, n_layers, n_heads, attention)
+        return cls(vocab, best_dim, n_layers, n_heads, attention, attend_across_lines)
 
-    def forward(self, sequences):
+    def forward(self, sequences, target_mask=None):
         """
-        sequences: (b, n+1) raw token windows (the trainer samples these, identically for all models).
-        Returns the SUMMED cross-entropy over all b * n targets, and the number of targets.
+        sequences    (b, n+1) raw token windows (the trainer samples these, identically for all models)
+        target_mask  (b, n) bool: which next-token predictions are trained on.
+                     None = all of them (language modelling).
+        Returns the SUMMED cross-entropy over all targets, and the number of targets.
         """
-        V = len(self.vocab)
+        if target_mask is None:
+            target_mask = torch.ones_like(sequences[:, 1:], dtype=torch.bool)
 
         if self.attention == "causal":
             inputs, targets = sequences[:, :-1], sequences[:, 1:]                  # (b, n) each
@@ -267,16 +315,24 @@ class TransformerLM(nn.Module):
             attn_mask = torch.tril(torch.ones(n, n, dtype=torch.bool, device=sequences.device))
             attn_mask = attn_mask.expand(b, n, n)                                  # i may attend to j <= i
             positions = torch.arange(n, device=sequences.device).expand(b, n)      # 0 1 2 ... n-1
+            if not self.attend_across_lines:                                       # document masking:
+                start = line_starts(inputs, self.eol_id)
+                attn_mask = attn_mask & (start[:, :, None] == start[:, None, :])   # ... only within the line
+                positions = positions - start                                      # ... positions per line
             logits = self.network(inputs, attn_mask, positions)                    # (b, n, V)
-            loss_sum = F.cross_entropy(logits.reshape(-1, V), targets.reshape(-1), reduction="sum")
-            return loss_sum, targets.numel()
+            loss_sum = F.cross_entropy(logits[target_mask], targets[target_mask], reduction="sum")
+            return loss_sum, int(target_mask.sum())
 
         else:  # bidirectional
+            if self.attend_across_lines:
+                prefix_start = torch.zeros_like(target_mask, dtype=torch.long)     # prefixes start at x0
+            else:
+                prefix_start = line_starts(sequences[:, :-1], self.eol_id)         # ... or at their line start
             tokens, segment_ids, positions, pred_row, pred_col, pred_target = \
-                pack_bidirectional(sequences, self.pad_id)                         # b * (n//2+1) rows
+                pack_bidirectional(sequences, target_mask, prefix_start, self.pad_id)   # one prefix per target
             attn_mask = segment_ids[:, :, None] == segment_ids[:, None, :]         # attend within own prefix
             logits = self.network(tokens, attn_mask, positions)                    # (rows, n, V)
-            pred_logits = logits[pred_row, pred_col]                               # (b * n, V)
+            pred_logits = logits[pred_row, pred_col]                               # (num_targets, V)
             loss_sum = F.cross_entropy(pred_logits, pred_target, reduction="sum")
             return loss_sum, len(pred_target)
 
@@ -287,27 +343,32 @@ class TransformerLM(nn.Module):
         At every step the model runs on the whole current sequence and the LAST position
         predicts the next token. Causal: lower-triangular mask. Bidirectional: full mask --
         the current sequence is one prefix, exactly like a prefix in training.
-        (No KV cache: slower, but simple and correct for both attention types.)
+        With document masking, attention and positions are additionally restricted to lines,
+        as in training. (No KV cache: slower, but simple and correct for all settings.)
         """
         x = prompts
         for _ in range(num_new_tokens):
             B, T = x.shape
             if self.attention == "causal":
-                attn_mask = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))
+                attn_mask = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device)).expand(B, T, T)
             else:
-                attn_mask = torch.ones(T, T, dtype=torch.bool, device=x.device)
+                attn_mask = torch.ones(B, T, T, dtype=torch.bool, device=x.device)
             positions = torch.arange(T, device=x.device).expand(B, T)
-            logits = self.network(x, attn_mask.expand(B, T, T), positions)
+            if not self.attend_across_lines:
+                start = line_starts(x, self.eol_id)
+                attn_mask = attn_mask & (start[:, :, None] == start[:, None, :])
+                positions = positions - start
+            logits = self.network(x, attn_mask, positions)
             next_token = logits[:, -1].argmax(dim=-1)
             x = torch.cat([x, next_token[:, None]], dim=1)
         return x[:, prompts.shape[1]:]
 
     @torch.no_grad()
-    def evaluate(self, lines, batch_size=250):
+    def evaluate_accuracy(self, lines, batch_size=250):
         """
-        Exact-match accuracy on lines of the form "<prompt> = <answer>".
-        The model gets "<eol> <prompt> =" (in training, every example follows the <eol> of the
-        previous line) and must generate "<answer> <eol>".
+        Task evaluation: exact-match accuracy on lines of the form "<prompt> = <answer>".
+        The model gets "<eol> <prompt> =" (training windows also start with the <eol> in front
+        of a line) and must generate "<answer> <eol>".
         """
         was_training = self.training
         self.eval()
@@ -316,10 +377,10 @@ class TransformerLM(nn.Module):
         # split every line at the delimiter into prompt (incl. "=") and answer, as token ids
         examples = []
         for line in lines:
-            tokens = line.split()
-            split = tokens.index("=") + 1
-            prompt = [self.stoi[t] for t in [EOL] + tokens[:split]]
-            answer = [self.stoi[t] for t in tokens[split:] + [EOL]]
+            words = line.split()
+            split = words.index("=") + 1
+            prompt = [self.stoi.get(w, self.stoi[UNK]) for w in [EOL] + words[:split]]
+            answer = [self.stoi.get(w, self.stoi[UNK]) for w in words[split:] + [EOL]]
             examples.append((prompt, answer))
 
         # batch examples of equal prompt and answer length together
@@ -339,26 +400,75 @@ class TransformerLM(nn.Module):
         self.train(was_training)
         return num_correct / len(examples)
 
-    def show_batch(self, sequence):
-        """Print how ONE training sequence (n+1 token ids) is turned into inputs, masks and targets."""
-        seq = sequence[None, :].cpu()  # (1, n+1)
+    @torch.no_grad()
+    def evaluate_perplexity(self, lines, context_length=127, loss_on="all", batch_size=8):
+        """
+        Perplexity on held-out text: exp(mean cross-entropy per target token).
+        The text becomes one token stream (as in training), which is cut into consecutive windows
+        of context_length + 1 tokens that overlap by one token, so every token except the first
+        is predicted exactly once. Each window goes through forward(), exactly like in training,
+        so this works for both attention types.
+        loss_on="answers" only counts the tokens after "=" (answer perplexity for tasks).
+        """
+        was_training = self.training
+        self.eval()
+        device = next(self.parameters()).device
+        tokens, answer_flags, _ = encode_lines(lines, self.stoi)
+        n = context_length
+
+        starts = list(range(0, len(tokens) - 1, n))                 # window covers tokens[s : s+n+1]
+        full = [s for s in starts if s + n + 1 <= len(tokens)]
+        last = [s for s in starts if s + n + 1 > len(tokens)]      # the shorter last window, if any
+        batches = [(full[i:i + batch_size], n + 1) for i in range(0, len(full), batch_size)]
+        batches += [([s], len(tokens) - s) for s in last]
+
+        total_loss, total_targets = 0.0, 0
+        for batch_starts, length in batches:
+            window = torch.tensor(batch_starts)[:, None] + torch.arange(length)
+            target_mask = answer_flags[window][:, 1:] if loss_on == "answers" else None
+            if target_mask is not None:
+                if not target_mask.any():
+                    continue
+                target_mask = target_mask.to(device)
+            loss_sum, num_targets = self(tokens[window].to(device), target_mask)
+            total_loss += loss_sum.item()
+            total_targets += num_targets
+
+        self.train(was_training)
+        return math.exp(total_loss / total_targets)
+
+    def show_batch(self, sequence, target_mask=None):
+        """Print how ONE training window (n+1 token ids) is turned into inputs, masks and targets.
+        target_mask (n,) bool marks the trained predictions (None = all, language modelling)."""
+        seq = sequence[None, :].cpu()                                   # (1, n+1)
         n = seq.shape[1] - 1
+        mask = torch.ones(1, n, dtype=torch.bool) if target_mask is None else target_mask[None, :].cpu()
         words = [self.vocab[i] for i in seq[0].tolist()]
-        print(f"\nsequence ({n + 1} tokens = context_length + 1):\n  {' '.join(words)}\n")
+        start = line_starts(seq[:, :-1], self.eol_id)
+        print(f"\nwindow ({n + 1} tokens = context_length + 1), "
+              f"{'attending across lines' if self.attend_across_lines else 'document masking: attention only within a line'}:"
+              f"\n  {' '.join(words)}\n")
 
         if self.attention == "causal":
-            print("causal LM: ONE forward pass over the first n tokens, n predictions")
+            print(f"causal LM: ONE forward pass over the first n tokens; {int(mask.sum())} of {n} predictions are targets")
+            positions = torch.arange(n) - (0 if self.attend_across_lines else start[0])
             for k in range(1, n + 1):
-                print(f"  position {k - 1:3d} ({words[k - 1]:>5}) predicts {words[k]}")
+                status = "target" if mask[0, k - 1] else "not trained"
+                print(f"  position {int(positions[k - 1]):3d} ({words[k - 1]:>5}) predicts {words[k]:>5}   ({status})")
             attn_mask = torch.tril(torch.ones(n, n, dtype=torch.bool))
+            if not self.attend_across_lines:
+                attn_mask = attn_mask & (start[0][:, None] == start[0][None, :])
             print("\nattention mask (row = query, column = key):")
             print(mask_as_text(attn_mask, words[:n]))
             return
 
-        tokens, segment_ids, positions, pred_row, pred_col, pred_target = pack_bidirectional(seq, self.pad_id)
-        print(f"bidirectional LM: n = {n} prediction tasks, one per prefix")
+        prefix_start = torch.zeros_like(start) if self.attend_across_lines else start
+        tokens, segment_ids, positions, pred_row, pred_col, pred_target = \
+            pack_bidirectional(seq, mask, prefix_start, self.pad_id)
+        print(f"bidirectional LM: one prefix per target, {int(mask.sum())} of {n} possible prefixes")
         for k in range(1, n + 1):
-            print(f"  [{' '.join(words[:k])}] -> {words[k]}")
+            if mask[0, k - 1]:
+                print(f"  [{' '.join(words[int(prefix_start[0, k - 1]):k])}] -> {words[k]}")
 
         print(f"\npacked into {len(tokens)} rows (= forward-pass rows) of {n} tokens:")
         for r in range(len(tokens)):
@@ -370,7 +480,7 @@ class TransformerLM(nn.Module):
             print(f"         positions {' '.join(map(str, positions[r].tolist()))}")
             print(f"         predict   {', '.join(f'col {c} -> {t}' for c, t in zip(cols, targets))}")
 
-        r = 1 if len(tokens) > 1 else 0
+        r = int(((segment_ids == 2).any(dim=1)).nonzero()[0]) if (segment_ids == 2).any() else 0
         attn_mask = segment_ids[r][:, None] == segment_ids[r][None, :]
         print(f"\nattention mask of row {r} (block diagonal: each prefix sees all of itself, not the other):")
         print(mask_as_text(attn_mask, [self.vocab[t] for t in tokens[r].tolist()]))
@@ -383,8 +493,8 @@ class TransformerLM(nn.Module):
 
     def save(self, path):
         """Save weights together with everything needed to rebuild the model."""
-        hyperparameters = dict(vocab=self.vocab, dim=self.dim, n_layers=self.n_layers,
-                               n_heads=self.n_heads, attention=self.attention)
+        hyperparameters = dict(vocab=self.vocab, dim=self.dim, n_layers=self.n_layers, n_heads=self.n_heads,
+                               attention=self.attention, attend_across_lines=self.attend_across_lines)
         torch.save({"hyperparameters": hyperparameters, "state_dict": self.state_dict()}, path)
 
     @classmethod
@@ -395,6 +505,7 @@ class TransformerLM(nn.Module):
         return model.to(device)
 
     def extra_repr(self):
-        return (f"attention={self.attention}, dim={self.dim}, n_layers={self.n_layers}, "
+        return (f"attention={self.attention}, attend_across_lines={self.attend_across_lines}, "
+                f"dim={self.dim}, n_layers={self.n_layers}, "
                 f"n_heads={self.n_heads}, vocab_size={len(self.vocab)}, "
                 f"parameters={self.num_parameters():,}")

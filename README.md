@@ -1,106 +1,143 @@
 # Inductive biases of sequence models: a small, readable lab
 
-Train small language models on synthetic tasks and compare how different architectures
-learn them. Currently there are two attention types for the same Llama-style transformer:
+Train small language models on synthetic tasks (or on real text such as WikiText) and compare how
+different architectures learn. Currently there are two attention types for the same Llama-style transformer:
 
-| attention | how the model sees a sequence | predictions per forward-pass row |
-|---|---|---|
-| `causal` | each token sees only the tokens to its left | n (every position predicts the next token) |
-| `bidirectional` | the sequence is cut into prefixes, and every token sees its whole prefix | 1 per prefix (the last prefix token predicts the next token), packed two prefixes per row |
+| attention | how the model sees a sequence |
+|---|---|
+| `causal` | each token sees only the tokens to its left, and ONE forward pass predicts every position |
+| `bidirectional` | one prefix per prediction: every token sees its whole prefix, and the last prefix token predicts the next token. Prefixes are packed up to two per row. |
 
-**The comparison is controlled.** All models are trained on the same sequences, in the same order,
+**The comparison is controlled.** All models are trained on the same windows, in the same order,
 with the same target tokens. They take the same number of optimizer steps with the same loss
 normalisation, and models of the same size start from identical weights.
+
+## Three settings worth understanding
+
+| setting | where | options |
+|---|---|---|
+| `ATTENTION` | model | `"causal"` / `"bidirectional"` |
+| `LOSS_ON` | training | `"all"`: **language modelling**, where every token is a target.<br>`"answers"`: **prefix completion**, where only the tokens after `=` are targets and the prompt is input but never predicted |
+| `ATTEND_ACROSS_LINES` | model | `True`: tokens attend to all earlier lines in the window (plain LM over a token stream).<br>`False`: **document masking**, where tokens attend only within their own line and positions restart at every line |
+
+On the synthetic tasks, `LOSS_ON = "answers"` and `ATTEND_ACROSS_LINES = False` are the settings that make the
+tasks learnable (see "Things worth knowing"). On WikiText, `LOSS_ON = "all"` is the only sensible choice.
 
 ## Files
 
 | file | contains |
 |---|---|
 | `tasks.py` | task generators (`TASKS`) and `write_task_data`; data is written as plain text files |
-| `corpus.py` | `Corpus`: training lines, test sets and vocabulary of one task |
-| `model.py` | `Transformer` (the Llama network) and `TransformerLM` (attention type, packing, loss, generation, evaluation, save/load) |
-| `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay, gradient accumulation, logging) |
-| `experiment.py` | **one run**: settings at the top, then training and evaluation |
+| `corpus.py` | `Corpus`: training stream, answer flags, test sets, valid/test text and vocabulary |
+| `model.py` | `Transformer` (the Llama network) and `TransformerLM` (attention type, document masking, packing, loss, generation, evaluation, save/load) |
+| `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay, gradient accumulation, evaluation during training, logging) |
+| `experiment.py` | **one run**: settings at the top, then training and final evaluation |
 | `run_all.py` | all tasks × attention types, followed by a comparison per task |
-| `compare.py` | accuracy table and plots for finished runs |
-| `check_packing.py` | sanity checks: packing reproduces the causal LM, and the chunk size doesn't change gradients |
+| `compare.py` | table and plots for finished runs |
+| `prepare_wikitext.py` | downloads WikiText-2/103 into `data/wikitext2/` (needs `pip install datasets`) |
+| `check_packing.py` | sanity checks: packing reproduces the causal LM (with and without document masking), and the chunk size doesn't change gradients |
 | `check_against_hf.py` | optional: our network and HF `LlamaForCausalLM` give identical logits |
 
-Requirements: `pip install -r requirements.txt` (`torch`, `matplotlib`; `transformers` is only needed for `check_against_hf.py`).
+Requirements: `pip install -r requirements.txt` (`torch`, `matplotlib`).
 
 ## Quick start
 
 All scripts are configured by variables at the top of the file. There are no command-line arguments.
 
 ```bash
-python experiment.py     # TASK = "recall", ATTENTION = "bidirectional", ...
-                         # then set ATTENTION = "causal" and run again
-python compare.py        # table + plots in results/recall/
+python experiment.py      # CORPUS = "recall", ATTENTION = "causal", LOSS_ON = "answers", ...
+                          # then ATTENTION = "bidirectional" and run again
+python compare.py         # table + plots in results/recall_answers/
 ```
 
-Missing task data is generated automatically. `python tasks.py` writes the data for all tasks explicitly.
+Missing task data is generated automatically. For WikiText:
 
-Each run folder contains `log.tsv` (the loss curve as text), `loss.png`, `accuracy.tsv`, `model.pt`
-and `training_parameters.json`.
+```bash
+python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt
+# experiment.py: CORPUS = "wikitext2", LOSS_ON = "all", ATTEND_ACROSS_LINES = True (or False)
+```
+
+Each run folder contains `log.tsv` and `loss.png` (training loss), `eval.tsv` and `eval.png` (evaluation during training:
+task accuracy and/or validation perplexity), `final_results.tsv`, `model.pt` and `training_parameters.json`.
 
 ## How the pieces fit together
 
 ```python
 corpus = Corpus("data/recall")
-model = TransformerLM(corpus.vocab, dim=128, n_layers=4, n_heads=4, attention="bidirectional")
-Trainer(model, corpus).train("runs/recall_bidirectional", context_length=127, batch_size=32,
-                             mini_batch_chunk_size=4, steps=3000, lr=1e-3)
-accuracy = model.evaluate(corpus.test_sets[16])
+model = TransformerLM(corpus.vocab, dim=128, n_layers=4, n_heads=4,
+                      attention="bidirectional", attend_across_lines=False)
+Trainer(model, corpus).train("runs/recall_bidirectional", loss_on="answers", context_length=127,
+                             batch_size=32, mini_batch_chunk_size=4, steps=20000, lr=3e-4)
+accuracy = model.evaluate_accuracy(corpus.test_sets[16])
+perplexity = model.evaluate_perplexity(corpus.test_lines)        # for text corpora
 ```
 
-**Model hyperparameters** go into the model (`dim`, `n_layers`, `n_heads`, `attention`).
-**Training hyperparameters** go into `Trainer.train` (`context_length`, `batch_size`, `steps`, `lr`, ...).
+**Model hyperparameters** go into the model (`dim`, `n_layers`, `n_heads`, `attention`, `attend_across_lines`).
+**Training hyperparameters** go into `Trainer.train` (`loss_on`, `context_length`, `batch_size`, `steps`, `lr`, ...).
 
 One optimizer step:
 
 ```
-Trainer:            sample B raw sequences of n+1 tokens (the same for every model)
-                    split them into chunks of mini_batch_chunk_size sequences
-  for each chunk:     loss_sum, _ = model(chunk)          <- the model decides how to process a sequence
-                      (loss_sum / (B * n)).backward()     <- gradients add up across chunks
+Trainer:            sample B windows of n+1 tokens from the training stream (the same for every model);
+                    each window starts at the beginning of a line
+                    target_mask = all positions (loss_on="all") or the answer positions (loss_on="answers")
+                    split the windows into chunks of mini_batch_chunk_size
+  for each chunk:     loss_sum, _ = model(chunk, chunk_target_mask)    <- the model decides how to process a window
+                      (loss_sum / number of targets in the whole mini-batch).backward()
                     optimizer.step()
 
-TransformerLM.forward(chunk):
-  causal:           one row per sequence, lower-triangular mask, n predictions per row
-  bidirectional:    n prefixes per sequence, packed into n//2 + 1 rows, block-diagonal mask,
+TransformerLM.forward(chunk, target_mask):
+  causal:           one row per window, lower-triangular mask, each target read off at its position
+  bidirectional:    one prefix per target, packed up to two per row, block-diagonal mask,
                     ONE forward pass over all rows of the chunk
+  document masking: additionally restricts attention to the current line and restarts positions per line
+                    (for the bidirectional LM, a prefix then starts at the beginning of its line)
 ```
 
 `mini_batch_chunk_size` only controls memory, so the gradient is the same for every chunk size
-(`check_packing.py` tests this). The bidirectional LM turns every sequence into n//2 + 1 rows,
-so it needs much smaller chunks than the causal LM.
+(`check_packing.py` tests this). The bidirectional LM needs much smaller chunks than the causal LM.
 
-Because all training compute goes through `forward()`, the model also works with DDP,
-`accelerate` and `torch.compile` without changes.
+Because all training compute goes through `forward()`, the model also works with DDP, `accelerate` and
+`torch.compile` without changes.
 
 ## Looking inside
 
-Set `SHOW_BATCH = True` in `experiment.py` to print how one short sequence is processed:
-its tokens, positions and attention mask, and for the bidirectional LM, the n prediction tasks
-and how they are packed into rows. You can also call `model.show_batch(sequence)` directly.
+Set `SHOW_BATCH = True` in `experiment.py` to print how one short window is processed with the current settings:
+which predictions are targets, the attention mask, and for the bidirectional LM, the prefixes and how they are
+packed into rows (tokens, segments, positions, prediction columns). You can also call
+`model.show_batch(tokens, target_mask)` directly.
 
 ## Things worth knowing
 
 - **Data format.** Each line is `<prompt> = <answer>`, for example `a 4 k 7 q 1 ? k = 7`. All lines are concatenated
-  into one token stream with an `<eol>` token after each line, and training windows are cut out of it at random.
-  This is ordinary LM pretraining, so the model learns from the data that the answer follows `=`.
-- **Odd context length.** The n prefixes contain n(n+1)/2 tokens, so at least (n+1)/2 rows of n tokens are
-  needed. For odd n the packing reaches exactly that (no padding). For even n it wastes half a row per sequence.
-- **The loss does not go to zero.** Most tokens (random keys, bits, letters) can't be predicted.
-  Watch the accuracy on the answers, not the absolute loss.
-- **Compute.** Per optimizer step, the bidirectional LM processes about n/2 times as many rows as the causal LM.
-- **Evaluation** uses greedy decoding without a KV cache and scores exact match. For the bidirectional LM, the
-  whole current sequence is one prefix with a full attention mask, exactly as in training.
+  into one token stream with an `<eol>` token in front of every line, and training windows of n+1 tokens start at
+  random line beginnings. A text corpus works the same way, with one paragraph per line.
+- **Language modelling vs. prefix completion on the tasks.** With `LOSS_ON = "all"`, most targets are random keys,
+  bits or letters that can't be predicted, so the useful signal from the answers is tiny. With `"answers"`, every
+  gradient is about the task.
+- **Document masking matters a lot for the tasks.** A window holds several examples, and in associative recall the
+  same keys appear in neighbouring examples with different values. With `ATTEND_ACROSS_LINES = True`, a small causal
+  model stayed at the "pick any value from this line" level for 12,000 steps. With document masking it solved the
+  task after about 3,000 steps. Large LMs face the same issue: Llama 3 masks attention between documents packed into
+  one sequence.
+- **Recall is learned through a plateau and a sudden jump.** Watch `eval.png`: accuracy sits at a guessing level for
+  a while and then jumps. A learning rate of 1e-3 was too high for this, and 3e-4 works.
+- **The loss does not go to zero with `LOSS_ON = "all"`.** Watch the accuracy on the answers, not the absolute loss.
+- **Packing.** With `LOSS_ON = "all"` and without document masking, the prefixes have lengths 1 … n and pack into
+  exactly n//2 + 1 rows, with no padding for odd n. With answers-only targets or document masking, the prefixes
+  are fewer and shorter, and the packing pairs a long prefix with a short one whenever both fit.
+- **Compute.** The bidirectional LM processes one prefix per target. For language modelling that's about n/2 times
+  as many rows as the causal LM.
+- **Evaluation.** Task accuracy uses greedy decoding without a KV cache and scores exact match. Perplexity cuts the
+  held-out text into consecutive windows and runs them through `forward()`, exactly as in training, so it works for
+  both attention types.
 
 ## Extending
 
 - **New task:** write `my_task(rng, length) -> (prompt, answer)` in `tasks.py` and add it to `TASKS`
   together with its training and test lengths.
+- **New corpus:** a folder with `train.txt` and optionally `valid.txt` / `test.txt` (perplexity) and
+  `test_len*.txt` (task accuracy), with one line per example or paragraph.
 - **New architecture** (RNN, Gated DeltaNet, ...): write a class with the same interface as `TransformerLM`.
-  The trainer only needs `forward(sequences) -> (loss_sum, num_targets)` and `save(path)`, and `evaluate(lines)`
-  is used for the accuracy.
+  The trainer needs `forward(sequences, target_mask) -> (loss_sum, num_targets)` and `save(path)`, and evaluation
+  uses `evaluate_accuracy(lines)` and `evaluate_perplexity(lines)`.
