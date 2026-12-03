@@ -11,7 +11,7 @@ Needs `pip install transformers` (only for this script).
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
-from model import Transformer, llama_mlp_hidden_dim
+from model import Transformer, llama_mlp_hidden_dim  # the network inside TransformerLM
 
 vocab_size, dim, n_layers, n_heads, T = 40, 128, 4, 4, 32
 

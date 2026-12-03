@@ -22,15 +22,13 @@ Adding a task
 -------------
 1. write a function `my_task(rng, length) -> (prompt, answer)`
 2. add an entry to the TASKS dict at the bottom of the file
-3. run `python tasks.py --task my_task`
+3. run `python tasks.py` (or just start an experiment: missing data is generated)
 
 Usage
 -----
-    python tasks.py --task recall           # writes data/recall/train.txt, test_len*.txt
-    python tasks.py --task all
+    python tasks.py      # writes data/<task>/train.txt and test_len*.txt for all tasks
 """
 
-import argparse
 import os
 import random
 import string
@@ -89,34 +87,36 @@ TASKS = {
 }
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--task", required=True, help=f"one of {list(TASKS)} or 'all'")
-    parser.add_argument("--out_dir", default="data")
-    parser.add_argument("--num_train", type=int, default=50_000, help="number of training lines")
-    parser.add_argument("--num_test", type=int, default=500, help="number of test lines per test length")
-    parser.add_argument("--seed", type=int, default=0)
-    args = parser.parse_args()
+def write_task_data(task_name, out_dir="data", num_train=50_000, num_test=500, seed=0):
+    """Write data/<task>/train.txt and one data/<task>/test_len<L>.txt per test length."""
+    task_fn, train_lengths, test_lengths = TASKS[task_name]
+    rng = random.Random(seed)
+    task_dir = os.path.join(out_dir, task_name)
+    os.makedirs(task_dir, exist_ok=True)
 
-    task_names = list(TASKS) if args.task == "all" else [args.task]
-    for name in task_names:
-        task_fn, train_lengths, test_lengths = TASKS[name]
-        rng = random.Random(args.seed)
-        task_dir = os.path.join(args.out_dir, name)
-        os.makedirs(task_dir, exist_ok=True)
+    # training data: one example per line, prompt and answer together
+    with open(os.path.join(task_dir, "train.txt"), "w") as f:
+        for _ in range(num_train):
+            prompt, answer = task_fn(rng, rng.choice(train_lengths))
+            f.write(f"{prompt} {answer}\n")
 
-        # training data: one example per line, prompt and answer together
-        with open(os.path.join(task_dir, "train.txt"), "w") as f:
-            for _ in range(args.num_train):
-                prompt, answer = task_fn(rng, rng.choice(train_lengths))
+    # test data: one file per length, same line format
+    for length in test_lengths:
+        with open(os.path.join(task_dir, f"test_len{length}.txt"), "w") as f:
+            for _ in range(num_test):
+                prompt, answer = task_fn(rng, length)
                 f.write(f"{prompt} {answer}\n")
 
-        # test data: one file per length, same line format
-        for length in test_lengths:
-            with open(os.path.join(task_dir, f"test_len{length}.txt"), "w") as f:
-                for _ in range(args.num_test):
-                    prompt, answer = task_fn(rng, length)
-                    f.write(f"{prompt} {answer}\n")
+    print(f"wrote {task_dir}/train.txt ({num_train} lines) and test files for lengths {test_lengths}")
 
-        print(f"wrote {task_dir}/train.txt ({args.num_train} lines) "
-              f"and test files for lengths {test_lengths}")
+
+if __name__ == "__main__":
+    # ------------------------------------------------------------ settings
+    TASK_NAMES = list(TASKS)  # or e.g. ["recall"]
+    OUT_DIR = "data"
+    NUM_TRAIN = 50_000        # training lines per task
+    NUM_TEST = 500            # test lines per test length
+    SEED = 0
+
+    for name in TASK_NAMES:
+        write_task_data(name, OUT_DIR, NUM_TRAIN, NUM_TEST, SEED)

@@ -1,87 +1,106 @@
 # Inductive biases of sequence models: a small, readable lab
 
 Train small language models on synthetic tasks and compare how different architectures
-learn them. Currently there are two modes of the same Llama-style transformer:
+learn them. Currently there are two attention types for the same Llama-style transformer:
 
-| mode | attention | predictions per forward pass |
+| attention | how the model sees a sequence | predictions per forward-pass row |
 |---|---|---|
 | `causal` | each token sees only the tokens to its left | n (every position predicts the next token) |
-| `bidirectional` | the input is a prefix and every token sees the whole prefix | 1 per prefix (the last prefix token predicts the next token) |
+| `bidirectional` | the sequence is cut into prefixes, and every token sees its whole prefix | 1 per prefix (the last prefix token predicts the next token), packed two prefixes per row |
 
-**The comparison is controlled.** Both modes are trained on the same sequences, in the same order,
+**The comparison is controlled.** All models are trained on the same sequences, in the same order,
 with the same target tokens. They take the same number of optimizer steps with the same loss
-normalisation and start from identical weights. The bidirectional LM turns each sequence into n prefixes,
-packs them two per row (prefix k next to prefix n−k), and accumulates gradients over all of them
-before each optimizer step.
+normalisation, and models of the same size start from identical weights.
 
 ## Files
 
-| file | what it does |
+| file | contains |
 |---|---|
-| `tasks.py` | task generators; writes `data/<task>/train.txt` and `test_len*.txt` as plain text |
-| `model.py` | Llama-style transformer (RMSNorm, RoPE, SwiGLU), attention written out explicitly |
-| `train.py` | tokenizer, bidirectional packing, training loop (AdamW, warmup and cosine decay), logging |
-| `evaluate.py` | greedy decoding, exact-match accuracy per test length, comparison plots |
-| `check_packing.py` | sanity check: packed prefixes with causal masks reproduce the causal LM exactly |
-| `check_against_hf.py` | optional: our model and HF `LlamaForCausalLM` give identical logits |
-| `run_all.sh` | all tasks × both modes, then evaluation |
+| `tasks.py` | task generators (`TASKS`) and `write_task_data`; data is written as plain text files |
+| `corpus.py` | `Corpus`: training lines, test sets and vocabulary of one task |
+| `model.py` | `Transformer` (the Llama network) and `TransformerLM` (attention type, packing, loss, generation, evaluation, save/load) |
+| `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay, gradient accumulation, logging) |
+| `experiment.py` | **one run**: settings at the top, then training and evaluation |
+| `run_all.py` | all tasks × attention types, followed by a comparison per task |
+| `compare.py` | accuracy table and plots for finished runs |
+| `check_packing.py` | sanity checks: packing reproduces the causal LM, and the chunk size doesn't change gradients |
+| `check_against_hf.py` | optional: our network and HF `LlamaForCausalLM` give identical logits |
 
 Requirements: `torch`, `matplotlib` (and `transformers` only for `check_against_hf.py`).
 
 ## Quick start
 
+All scripts are configured by variables at the top of the file. There are no command-line arguments.
+
 ```bash
-python tasks.py --task recall
-python train.py --data data/recall/train.txt --mode causal        --out_dir runs/recall_causal
-python train.py --data data/recall/train.txt --mode bidirectional --out_dir runs/recall_bidir
-python evaluate.py --data_dir data/recall --runs runs/recall_causal runs/recall_bidir
+python experiment.py     # TASK = "recall", ATTENTION = "bidirectional", ...
+                         # then set ATTENTION = "causal" and run again
+python compare.py        # table + plots in results/recall/
 ```
 
-Each run folder has `log.tsv` (the loss curve as text), `loss.png` and `model.pt`.
-`results/<task>/` has `accuracy.tsv`, `accuracy.png` (accuracy against test length) and `loss.png`
-(both runs' loss curves on one plot; they are comparable because the targets are identical).
+Missing task data is generated automatically. `python tasks.py` writes the data for all tasks explicitly.
+
+Each run folder contains `log.tsv` (the loss curve as text), `loss.png`, `accuracy.tsv`, `model.pt`
+and `training_parameters.json`.
+
+## How the pieces fit together
+
+```python
+corpus = Corpus("data/recall")
+model = TransformerLM(corpus.vocab, dim=128, n_layers=4, n_heads=4, attention="bidirectional")
+Trainer(model, corpus).train("runs/recall_bidirectional", context_length=127, batch_size=32,
+                             mini_batch_chunk_size=4, steps=3000, lr=1e-3)
+accuracy = model.evaluate(corpus.test_sets[16])
+```
+
+**Model hyperparameters** go into the model (`dim`, `n_layers`, `n_heads`, `attention`).
+**Training hyperparameters** go into `Trainer.train` (`context_length`, `batch_size`, `steps`, `lr`, ...).
+
+One optimizer step:
+
+```
+Trainer:            sample B raw sequences of n+1 tokens (the same for every model)
+                    split them into chunks of mini_batch_chunk_size sequences
+  for each chunk:     loss_sum, _ = model(chunk)          <- the model decides how to process a sequence
+                      (loss_sum / (B * n)).backward()     <- gradients add up across chunks
+                    optimizer.step()
+
+TransformerLM.forward(chunk):
+  causal:           one row per sequence, lower-triangular mask, n predictions per row
+  bidirectional:    n prefixes per sequence, packed into n//2 + 1 rows, block-diagonal mask,
+                    ONE forward pass over all rows of the chunk
+```
+
+`mini_batch_chunk_size` only controls memory, so the gradient is the same for every chunk size
+(`check_packing.py` tests this). The bidirectional LM turns every sequence into n//2 + 1 rows,
+so it needs much smaller chunks than the causal LM.
+
+Because all training compute goes through `forward()`, the model also works with DDP,
+`accelerate` and `torch.compile` without changes.
 
 ## Looking inside
 
-Print how one sequence becomes model inputs: tokens, positions, attention mask and,
-for the bidirectional LM, the n prediction tasks and how they are packed into rows:
-
-```bash
-python train.py --data data/recall/train.txt --mode causal        --context_length 8 --show_batch
-python train.py --data data/recall/train.txt --mode bidirectional --context_length 8 --show_batch
-```
-
-The training loop in `train.py` is a single block with no helper calls. You can put a
-`print(...)` anywhere in it to see the tensors.
-
-## Important flags (`train.py`)
-
-| flag | meaning |
-|---|---|
-| `--context_length` | n, tokens per training sequence |
-| `--batch_size` | sequences per optimizer step |
-| `--micro_batch_size` | bidirectional only: packed rows per forward pass (memory knob, does not change the math) |
-| `--dim`, `--n_layers`, `--n_heads` | model size |
-| `--target_params` | choose the width automatically to hit this parameter count (overrides `--dim`) |
-| `--steps`, `--lr`, `--warmup_steps`, `--min_lr_ratio`, `--weight_decay` | AdamW with linear warmup and cosine decay |
-
-The exact parameter count is printed at startup, both with and without the embedding and output layers.
+Set `SHOW_BATCH = True` in `experiment.py` to print how one short sequence is processed:
+its tokens, positions and attention mask, and for the bidirectional LM, the n prediction tasks
+and how they are packed into rows. You can also call `model.show_batch(sequence)` directly.
 
 ## Things worth knowing
 
 - **Data format.** Each line is `<prompt> = <answer>`, for example `a 4 k 7 q 1 ? k = 7`. All lines are concatenated
-  into one token stream with an `<eol>` token after each line, and training windows of n+1 tokens are cut out of it at random.
+  into one token stream with an `<eol>` token after each line, and training windows are cut out of it at random.
   This is ordinary LM pretraining, so the model learns from the data that the answer follows `=`.
+- **Odd context length.** The n prefixes contain n(n+1)/2 tokens, so at least (n+1)/2 rows of n tokens are
+  needed. For odd n the packing reaches exactly that (no padding). For even n it wastes half a row per sequence.
 - **The loss does not go to zero.** Most tokens (random keys, bits, letters) can't be predicted.
   Watch the accuracy on the answers, not the absolute loss.
 - **Compute.** Per optimizer step, the bidirectional LM processes about n/2 times as many rows as the causal LM.
-  That extra compute is the cost of its inductive bias.
-- **Evaluation** re-processes the full sequence at every decoding step (no KV cache). For the
-  bidirectional LM, the whole current sequence is one prefix with a full attention mask, exactly as in training.
+- **Evaluation** uses greedy decoding without a KV cache and scores exact match. For the bidirectional LM, the
+  whole current sequence is one prefix with a full attention mask, exactly as in training.
 
 ## Extending
 
 - **New task:** write `my_task(rng, length) -> (prompt, answer)` in `tasks.py` and add it to `TASKS`
   together with its training and test lengths.
-- **New architecture** (RNN, Gated DeltaNet, ...): implement `forward(tokens, attn_mask, positions) -> logits`.
-  A recurrent model can simply ignore `attn_mask` and `positions`, and it then works with the `causal` mode as it is.
+- **New architecture** (RNN, Gated DeltaNet, ...): write a class with the same interface as `TransformerLM`.
+  The trainer only needs `forward(sequences) -> (loss_sum, num_targets)` and `save(path)`, and `evaluate(lines)`
+  is used for the accuracy.
