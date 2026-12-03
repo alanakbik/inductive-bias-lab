@@ -1,0 +1,6 @@
+# core: everything except check_against_hf.py
+torch>=2.0
+matplotlib>=3.5
+
+# optional: only needed for check_against_hf.py
+# transformers>=4.40

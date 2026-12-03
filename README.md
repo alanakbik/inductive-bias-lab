@@ -26,7 +26,7 @@ normalisation, and models of the same size start from identical weights.
 | `check_packing.py` | sanity checks: packing reproduces the causal LM, and the chunk size doesn't change gradients |
 | `check_against_hf.py` | optional: our network and HF `LlamaForCausalLM` give identical logits |
 
-Requirements: `torch`, `matplotlib` (and `transformers` only for `check_against_hf.py`).
+Requirements: `pip install -r requirements.txt` (`torch`, `matplotlib`; `transformers` is only needed for `check_against_hf.py`).
 
 ## Quick start
 
