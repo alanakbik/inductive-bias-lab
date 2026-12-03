@@ -68,8 +68,8 @@ def compare_runs(run_dirs, out_dir, title=""):
     # training loss curves -- comparable, because all models are trained on the same targets
     plt.figure(figsize=(6, 4))
     for name, d in zip(names, run_dirs):
-        _, log = read_tsv(os.path.join(d, "log.tsv"))
-        plt.plot([int(r[0]) for r in log], [float(r[2]) for r in log], label=name)
+        header, log = read_tsv(os.path.join(d, "log.tsv"))
+        plt.plot([int(r[0]) for r in log], [float(r[header.index("loss")]) for r in log], label=name)
     plt.yscale("log")
     plt.xlabel("optimizer step")
     plt.ylabel("training loss (per target token)")
@@ -86,7 +86,7 @@ def compare_runs(run_dirs, out_dir, title=""):
         if os.path.exists(os.path.join(d, "eval.tsv")):
             header, rows = read_tsv(os.path.join(d, "eval.tsv"))
             histories[name] = {m: ([int(r[0]) for r in rows], [float(r[i]) for r in rows])
-                               for i, m in enumerate(header) if i > 0}
+                               for i, m in enumerate(header) if m not in ("step", "forward_tokens")}
     eval_metrics = list(dict.fromkeys(m for h in histories.values() for m in h))
     if eval_metrics:
         fig, axes = plt.subplots(1, len(eval_metrics), figsize=(4 * len(eval_metrics), 3.5), squeeze=False)
@@ -110,16 +110,20 @@ def compare_runs(run_dirs, out_dir, title=""):
 
 
 def load_run(run_dir):
-    """Final results {metric: value}, training loss {step: loss} and evaluation curves
-    {metric: {step: value}} of one run."""
+    """One run: final results {metric: value}, training loss {step: loss}, evaluation curves
+    {metric: {step: value}} and training compute at every evaluation {step: forward_tokens}."""
     final = {r[0]: float(r[1]) for r in read_tsv(os.path.join(run_dir, "final_results.tsv"))[1]}
-    loss = {int(r[0]): float(r[2]) for r in read_tsv(os.path.join(run_dir, "log.tsv"))[1]}
-    evals = {}
+    header, rows = read_tsv(os.path.join(run_dir, "log.tsv"))
+    loss = {int(r[0]): float(r[header.index("loss")]) for r in rows}
+    evals, compute = {}, {}
     if os.path.exists(os.path.join(run_dir, "eval.tsv")):
         header, rows = read_tsv(os.path.join(run_dir, "eval.tsv"))
-        for i, metric in enumerate(header[1:], start=1):
-            evals[metric] = {int(r[0]): float(r[i]) for r in rows}
-    return final, loss, evals
+        for i, metric in enumerate(header):
+            if metric == "forward_tokens":
+                compute = {int(r[0]): int(r[i]) for r in rows}
+            elif metric != "step":
+                evals[metric] = {int(r[0]): float(r[i]) for r in rows}
+    return final, loss, evals, compute
 
 
 def plot_mean_and_range(ax, curves, label):
@@ -135,39 +139,50 @@ def plot_mean_and_range(ax, curves, label):
 def compare_seeds(groups, out_dir, title="", threshold=0.9):
     """
     groups: {configuration name: [run_dir for every seed]}.
-    Writes results_seeds.txt (mean and range of the final results, and for every accuracy metric
-    the first evaluation step at which each run reaches `threshold`), and the plots
-    loss_seeds.png, eval_seeds.png and accuracy_seeds.png (mean line + min-max band).
+    Writes results_seeds.txt with
+      - the final results: mean and range over seeds
+      - how fast every run reaches `threshold` accuracy: in optimizer steps (how much DATA it needs;
+        every model gets the same targets per step) and in forward tokens (how much COMPUTE it needs)
+    and the plots loss_seeds.png, eval_seeds.png, accuracy_seeds.png (mean line + min-max band)
+    and speed.png (steps and compute to threshold, one dot per seed).
     """
     os.makedirs(out_dir, exist_ok=True)
     runs = {name: [load_run(d) for d in run_dirs] for name, run_dirs in groups.items()}
     lines = []
 
     # final results: mean [min - max] over seeds
-    metrics = list(dict.fromkeys(m for group in runs.values() for final, _, _ in group for m in final))
+    metrics = list(dict.fromkeys(m for group in runs.values() for final, _, _, _ in group for m in final))
     width = max(len(name) for name in groups) + 2
     lines.append(f"final results, mean [min - max] over seeds ({title})")
     lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in metrics))
     for name, group in runs.items():
         cells = []
         for m in metrics:
-            values = [final[m] for final, _, _ in group if m in final]
+            values = [final[m] for final, _, _, _ in group if m in final]
             cells.append(f"{sum(values) / len(values):.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(22))
         lines.append(name.ljust(width) + "".join(cells))
 
-    # first evaluation step at which each run reaches the threshold
-    acc_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev in group for m in ev if m.startswith("acc")))
+    # how fast: the first evaluation at which each run reaches the threshold,
+    # as (optimizer step, training forward tokens) -- or None if it never does
+    acc_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev, _ in group for m in ev if m.startswith("acc")))
+    speed = {}  # (configuration, metric) -> one entry per seed
+    for name, group in runs.items():
+        for m in acc_metrics:
+            speed[name, m] = []
+            for _, _, ev, compute in group:
+                reached = [step for step, value in sorted(ev.get(m, {}).items()) if value >= threshold]
+                speed[name, m].append((reached[0], compute.get(reached[0])) if reached else None)
     if acc_metrics:
-        lines.append(f"\nfirst evaluation step with accuracy >= {threshold} (one entry per seed, '-' = never)")
+        lines.append(f"\nDATA: first evaluation step with accuracy >= {threshold} (one entry per seed, '-' = never)")
         lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in acc_metrics))
-        for name, group in runs.items():
-            cells = []
-            for m in acc_metrics:
-                steps = []
-                for _, _, ev in group:
-                    reached = [step for step, value in sorted(ev.get(m, {}).items()) if value >= threshold]
-                    steps.append(str(reached[0]) if reached else "-")
-                cells.append(" ".join(steps).rjust(22))
+        for name in runs:
+            cells = [" ".join(str(s[0]) if s else "-" for s in speed[name, m]).rjust(22) for m in acc_metrics]
+            lines.append(name.ljust(width) + "".join(cells))
+        lines.append(f"\nCOMPUTE: million training forward tokens until accuracy >= {threshold} (one entry per seed, '-' = never)")
+        lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in acc_metrics))
+        for name in runs:
+            cells = [" ".join(f"{s[1] / 1e6:.3g}" if s and s[1] is not None else "-" for s in speed[name, m]).rjust(22)
+                     for m in acc_metrics]
             lines.append(name.ljust(width) + "".join(cells))
 
     with open(os.path.join(out_dir, "results_seeds.txt"), "w") as f:
@@ -177,7 +192,7 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
     # training loss: mean + range
     fig, ax = plt.subplots(figsize=(6, 4))
     for name, group in runs.items():
-        plot_mean_and_range(ax, [loss for _, loss, _ in group], name)
+        plot_mean_and_range(ax, [loss for _, loss, _, _ in group], name)
     ax.set_yscale("log")
     ax.set_xlabel("optimizer step")
     ax.set_ylabel("training loss (per target token)")
@@ -189,12 +204,12 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
     plt.close(fig)
 
     # evaluation during training: one panel per metric, mean + range
-    eval_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev in group for m in ev))
+    eval_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev, _ in group for m in ev))
     if eval_metrics:
         fig, axes = plt.subplots(1, len(eval_metrics), figsize=(4 * len(eval_metrics), 3.5), squeeze=False)
         for ax, metric in zip(axes[0], eval_metrics):
             for name, group in runs.items():
-                curves = [ev[metric] for _, _, ev in group if metric in ev]
+                curves = [ev[metric] for _, _, ev, _ in group if metric in ev]
                 if curves:
                     plot_mean_and_range(ax, curves, name)
             ax.set_title(metric)
@@ -214,7 +229,8 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
     if final_acc:
         fig, ax = plt.subplots(figsize=(6, 4))
         for name, group in runs.items():
-            curves = [{int(m.removeprefix("acc_len")): final[m] for m in final_acc if m in final} for final, _, _ in group]
+            curves = [{int(m.removeprefix("acc_len")): final[m] for m in final_acc if m in final}
+                      for final, _, _, _ in group]
             plot_mean_and_range(ax, curves, name)
         if title in TASKS:
             ax.axvline(max(TASKS[title][1]), color="gray", linestyle="--", label="longest training length")
@@ -228,7 +244,45 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
         fig.savefig(os.path.join(out_dir, "accuracy_seeds.png"))
         plt.close(fig)
 
-    print(f"wrote {out_dir}/results_seeds.txt and the *_seeds.png plots")
+    # how fast: steps (top row) and compute (bottom row) to threshold, one dot per seed, x = never reached
+    if acc_metrics:
+        names = list(runs)
+        fig, axes = plt.subplots(2, len(acc_metrics), figsize=(3.5 * len(acc_metrics), 7), squeeze=False)
+        for col, m in enumerate(acc_metrics):
+            for row, (index, unit, ylabel) in enumerate([(0, 1, "optimizer steps (data)"),
+                                                         (1, 1e6, "million forward tokens (compute)")]):
+                ax = axes[row][col]
+                reached = [s[index] / unit for name in names for s in speed[name, m] if s and s[index] is not None]
+                never = 1.15 * max(reached) if reached else 1.0  # where "never reached" is drawn
+                for x, name in enumerate(names):
+                    seeds = speed[name, m]
+                    for i, s in enumerate(seeds):
+                        offset = (i - (len(seeds) - 1) / 2) * 0.08  # side by side, so seeds don't hide each other
+                        if s and s[index] is not None:
+                            ax.plot(x + offset, s[index] / unit, "o", color=f"C{x}")
+                        else:
+                            ax.plot(x + offset, never, "x", color=f"C{x}", markersize=9)
+                ax.set_xticks(range(len(names)))
+                ax.set_xticklabels(names, rotation=30, ha="right", fontsize=7)
+                ax.set_xlim(-0.5, len(names) - 0.5)
+                if reached:
+                    ax.set_ylim(0, 1.25 * max(reached))
+                    ax.axhline(never, color="gray", linestyle=":", linewidth=1)
+                    ax.text(len(names) - 0.5, never, " never ", ha="right", va="bottom", fontsize=7, color="gray")
+                else:  # nobody reached the threshold: no scale to show
+                    ax.set_yticks([])
+                    ax.text(0.5, 0.5, "never reached", transform=ax.transAxes, ha="center", va="center", color="gray")
+                ax.grid(alpha=0.3)
+                if row == 0:
+                    ax.set_title(m)
+                if col == 0:
+                    ax.set_ylabel(ylabel)
+        fig.suptitle(f"{title}: first evaluation with accuracy >= {threshold}   (o = one seed, x = never reached)")
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "speed.png"))
+        plt.close(fig)
+
+    print(f"wrote {out_dir}/results_seeds.txt and the *_seeds.png / speed.png plots")
 
 
 def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16", threshold=0.9):
@@ -251,12 +305,12 @@ def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16
         curves[model] = [dict() for _ in next(iter(by_lr.values()))]
         for lr, run_dirs in by_lr.items():
             runs = [load_run(d) for d in run_dirs]
-            values = [final[select_metric] for final, _, _ in runs]
+            values = [final[select_metric] for final, _, _, _ in runs]
             means[lr] = sum(values) / len(values)
             for seed_curve, value in zip(curves[model], values):
                 seed_curve[lr] = value
             steps = []
-            for _, _, ev in runs:
+            for _, _, ev, _ in runs:
                 reached = [s for s, v in sorted(ev.get(select_metric, {}).items()) if v >= threshold]
                 steps.append(str(reached[0]) if reached else "-")
             lines.append(str(model).ljust(width) + f"{lr:10g}" +

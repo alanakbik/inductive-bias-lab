@@ -286,6 +286,10 @@ class TransformerLM(nn.Module):
         self.attention = attention
         self.attend_across_lines = attend_across_lines
         self.network = Transformer(len(self.vocab), dim, n_layers, n_heads)
+        # compute counter: token positions (incl. padding) processed by the network in forward(), summed
+        # over all calls. Every row has the same length n, so this is proportional to the FLOPs (about
+        # 6 * parameters * tokens for forward + backward, plus attention) and independent of the hardware.
+        self.forward_tokens = 0
 
     @classmethod
     def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal",
@@ -320,6 +324,7 @@ class TransformerLM(nn.Module):
                 attn_mask = attn_mask & (start[:, :, None] == start[:, None, :])   # ... only within the line
                 positions = positions - start                                      # ... positions per line
             logits = self.network(inputs, attn_mask, positions)                    # (b, n, V)
+            self.forward_tokens += inputs.numel()
             loss_sum = F.cross_entropy(logits[target_mask], targets[target_mask], reduction="sum")
             return loss_sum, int(target_mask.sum())
 
@@ -332,6 +337,7 @@ class TransformerLM(nn.Module):
                 pack_bidirectional(sequences, target_mask, prefix_start, self.pad_id)   # one prefix per target
             attn_mask = segment_ids[:, :, None] == segment_ids[:, None, :]         # attend within own prefix
             logits = self.network(tokens, attn_mask, positions)                    # (rows, n, V)
+            self.forward_tokens += tokens.numel()
             pred_logits = logits[pred_row, pred_col]                               # (num_targets, V)
             loss_sum = F.cross_entropy(pred_logits, pred_target, reduction="sum")
             return loss_sum, len(pred_target)

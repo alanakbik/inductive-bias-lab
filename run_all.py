@@ -56,7 +56,7 @@ BATCH_SIZE = 32
 CHUNK_SIZE = {"causal": 32, "bidirectional": 32}  # windows per forward pass: memory only, the results are identical.
                                                    # Lower it (e.g. bidirectional: 4) if the GPU runs out of memory.
 STEPS = 20000
-EVAL_EVERY = 1000
+EVAL_EVERY = 250                                   # finer resolution for "how fast is the threshold reached"
 
 SHARD = int(os.environ["SHARD"]) if "SHARD" in os.environ else None
 

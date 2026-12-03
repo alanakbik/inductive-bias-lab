@@ -28,6 +28,10 @@ Every eval_every steps the model is evaluated on whatever the corpus has:
     training examples instead of learning the task.
   - valid_ppl = exp(valid_loss), the usual number for language modelling (loss_on="all" only)
 
+Training compute is logged as forward_tokens: the token positions the network processed in
+training forward passes (see TransformerLM.forward_tokens). Steps measure how much DATA a model
+needs (every model gets the same targets per step); forward_tokens measure how much COMPUTE it needs.
+
 Output in out_dir: log.tsv + loss.png (training loss), eval.tsv + eval.png (evaluation during
 training), model.pt, training_parameters.json
 """
@@ -102,9 +106,10 @@ class Trainer:
               f"in {math.ceil(batch_size / mini_batch_chunk_size)} chunk(s) of <= {mini_batch_chunk_size} windows")
 
         log_file = open(os.path.join(out_dir, "log.tsv"), "w")
-        log_file.write("step\ttargets_seen\tloss\tlr\tseconds\n")
-        loss_history, eval_history = [], []   # (step, loss) and (step, {metric: value})
+        log_file.write("step\ttargets_seen\tforward_tokens\tloss\tlr\tseconds\n")
+        loss_history, eval_history = [], []   # (step, loss) and (step, forward_tokens, {metric: value})
         running_loss, running_steps, targets_seen = 0.0, 0, 0
+        forward_tokens = 0                    # training compute so far (see TransformerLM.forward_tokens)
         t0 = time.time()
 
         # ------------------------------------------------------------------ training loop
@@ -122,6 +127,7 @@ class Trainer:
             optimizer.zero_grad()
 
             step_loss = 0.0
+            tokens_before = model.forward_tokens
             for chunk, chunk_mask in zip(seqs.split(mini_batch_chunk_size), target_mask.split(mini_batch_chunk_size)):
                 if not chunk_mask.any():
                     continue                                    # nothing to learn in this chunk
@@ -132,6 +138,7 @@ class Trainer:
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
+            forward_tokens += model.forward_tokens - tokens_before   # compute of this training step only
             scheduler.step()                          # move the learning rate on to the next step
 
             # ---------------------------------------------------------------- logging
@@ -142,7 +149,7 @@ class Trainer:
                 avg_loss = running_loss / running_steps
                 running_loss, running_steps = 0.0, 0
                 seconds = time.time() - t0
-                log_file.write(f"{step + 1}\t{targets_seen}\t{avg_loss:.5f}\t{current_lr:.6f}\t{seconds:.1f}\n")
+                log_file.write(f"{step + 1}\t{targets_seen}\t{forward_tokens}\t{avg_loss:.5f}\t{current_lr:.6f}\t{seconds:.1f}\n")
                 log_file.flush()
                 loss_history.append((step + 1, avg_loss))
                 save_loss_plot(os.path.join(out_dir, "loss.png"), loss_history, os.path.basename(os.path.normpath(out_dir)))
@@ -160,7 +167,7 @@ class Trainer:
                     if loss_on == "all":
                         metrics["valid_ppl"] = math.exp(metrics["valid_loss"])
                 if metrics:
-                    eval_history.append((step + 1, metrics))
+                    eval_history.append((step + 1, forward_tokens, metrics))
                     save_eval(out_dir, eval_history)
                     print(f"  eval at step {step + 1}: " + "  ".join(f"{k} {v:.3f}" for k, v in metrics.items()))
 
@@ -185,11 +192,11 @@ def save_loss_plot(path, loss_history, title):
 def save_eval(out_dir, eval_history):
     """Write all evaluations so far to eval.tsv and plot them in eval.png
     (accuracies, losses and perplexities in separate panels)."""
-    names = list(eval_history[0][1])
+    names = list(eval_history[0][2])
     with open(os.path.join(out_dir, "eval.tsv"), "w") as f:
-        f.write("step\t" + "\t".join(names) + "\n")
-        for step, metrics in eval_history:
-            f.write(f"{step}\t" + "\t".join(f"{metrics[k]:.4f}" for k in names) + "\n")
+        f.write("step\tforward_tokens\t" + "\t".join(names) + "\n")
+        for step, tokens, metrics in eval_history:
+            f.write(f"{step}\t{tokens}\t" + "\t".join(f"{metrics[k]:.4f}" for k in names) + "\n")
 
     panels = [[k for k in names if k.startswith("acc")], [k for k in names if k.endswith("loss")],
               [k for k in names if k.endswith("ppl")]]
@@ -198,7 +205,7 @@ def save_eval(out_dir, eval_history):
     fig, axes = plt.subplots(1, len(panels), figsize=(6 * len(panels), 4), squeeze=False)
     for ax, panel in zip(axes[0], panels):
         for name in panel:
-            ax.plot([s for s, _ in eval_history], [m[name] for _, m in eval_history], marker="o", label=name)
+            ax.plot([s for s, _, _ in eval_history], [m[name] for _, _, m in eval_history], marker="o", label=name)
         ax.set_xlabel("optimizer step")
         ax.set_ylabel(next(label for key, label in ylabels.items() if key in panel[0]))
         if panel[0].startswith("acc"):

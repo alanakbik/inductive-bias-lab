@@ -52,9 +52,11 @@ python compare.py         # tables + plots in results/recall_answers/
 
 Run folders are named `runs/<corpus>_<attention>_<loss_on>_lr<lr>_seed<seed>`. `compare.py` writes three kinds of output:
 - **every run individually:** `results.txt`, `accuracy.png`, `loss.png`, `eval.png`
-- **summarised over seeds:** `results_seeds.txt` (mean [min–max] of the final results, plus the first evaluation step
-  at which each run reaches the accuracy threshold) and `accuracy_seeds.png`, `loss_seeds.png`, `eval_seeds.png`
+- **summarised over seeds:** `results_seeds.txt` (mean [min–max] of the final results, plus how fast each run reaches
+  the accuracy threshold, see below) and `accuracy_seeds.png`, `loss_seeds.png`, `eval_seeds.png`
   (mean as a line, range over seeds as a shaded band)
+- **how fast:** `speed.png`, steps and compute until each seed first reaches the accuracy threshold (one dot per seed,
+  `x` = never reached)
 - **the learning-rate sweep:** `learning_rates.txt` / `learning_rates.png` (final accuracy vs. learning rate, best learning
   rate per attention type), and in `best_lr/` the comparison of every attention type at **its own** best learning rate
 
@@ -172,6 +174,12 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   are fewer and shorter, and the packing pairs a long prefix with a short one whenever both fit.
 - **Compute.** The bidirectional LM processes one prefix per target. For language modelling that's about n/2 times
   as many rows as the causal LM.
+- **"How fast" has two meanings.** *Data*: how many optimizer steps until the accuracy threshold is reached. Every
+  model gets the same targets per step, so this is the number of training examples needed, which is the core
+  question for inductive biases. *Compute*: how many token positions the network processed in training forward
+  passes until then (`forward_tokens` in `log.tsv` and `eval.tsv`, proportional to FLOPs and independent of the
+  hardware). The bidirectional model can need fewer steps and still more compute. `results_seeds.txt` and
+  `speed.png` show both. The resolution is `EVAL_EVERY` steps (250 in `run_all.py`).
 - **Evaluation.** Task accuracy uses greedy decoding without a KV cache and scores exact match. Perplexity cuts the
   held-out text into consecutive windows and runs them through `forward()`, exactly as in training, so it works for
   both attention types.
