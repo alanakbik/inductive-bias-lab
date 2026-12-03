@@ -18,8 +18,8 @@ from trainer import Trainer
 CORPUS = "recall"                     # a folder in data/ (generated automatically for tasks in tasks.py)
 ATTENTION = "causal"                  # "causal" or "bidirectional"
 LOSS_ON = "answers"                   # "all" = language modelling, "answers" = prefix completion (tasks only)
-OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}"
 SEED = 0                              # model initialisation and data order
+OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_seed{SEED}"
 
 # model hyperparameters
 ATTEND_ACROSS_LINES = False           # False = document masking: attention only within a line (= example)

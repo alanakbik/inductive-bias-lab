@@ -1,6 +1,12 @@
 """
-Compare finished runs: a table of final results, accuracy vs. test length, training loss
-curves and evaluation curves during training.
+Compare finished runs.
+
+  compare_runs(run_dirs, ...)   every run individually: table of final results, accuracy vs.
+                                test length, training loss curves, evaluation curves
+  compare_seeds(groups, ...)    runs of the same configuration with different seeds, summarised:
+                                mean and range (min-max) over seeds, and the step at which each
+                                run first reaches an accuracy threshold
+
 Reads final_results.tsv, log.tsv and eval.tsv from every run folder.
 Set the variables below and run:  python compare.py
 """
@@ -100,11 +106,139 @@ def compare_runs(run_dirs, out_dir, title=""):
     print(f"wrote {out_dir}/results.txt and plots")
 
 
+def load_run(run_dir):
+    """Final results {metric: value}, training loss {step: loss} and evaluation curves
+    {metric: {step: value}} of one run."""
+    final = {r[0]: float(r[1]) for r in read_tsv(os.path.join(run_dir, "final_results.tsv"))[1]}
+    loss = {int(r[0]): float(r[2]) for r in read_tsv(os.path.join(run_dir, "log.tsv"))[1]}
+    evals = {}
+    if os.path.exists(os.path.join(run_dir, "eval.tsv")):
+        header, rows = read_tsv(os.path.join(run_dir, "eval.tsv"))
+        for i, metric in enumerate(header[1:], start=1):
+            evals[metric] = {int(r[0]): float(r[i]) for r in rows}
+    return final, loss, evals
+
+
+def plot_mean_and_range(ax, curves, label):
+    """curves: one {x: y} dict per seed. Plots the mean over seeds as a line and the range
+    (min to max) as a shaded band, at the x values that all seeds have."""
+    xs = sorted(set.intersection(*(set(c) for c in curves)))
+    values = [[c[x] for c in curves] for x in xs]
+    mean = [sum(v) / len(v) for v in values]
+    (line,) = ax.plot(xs, mean, label=f"{label} (mean of {len(curves)})")
+    ax.fill_between(xs, [min(v) for v in values], [max(v) for v in values], color=line.get_color(), alpha=0.2)
+
+
+def compare_seeds(groups, out_dir, title="", threshold=0.9):
+    """
+    groups: {configuration name: [run_dir for every seed]}.
+    Writes results_seeds.txt (mean and range of the final results, and for every accuracy metric
+    the first evaluation step at which each run reaches `threshold`), and the plots
+    loss_seeds.png, eval_seeds.png and accuracy_seeds.png (mean line + min-max band).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    runs = {name: [load_run(d) for d in run_dirs] for name, run_dirs in groups.items()}
+    lines = []
+
+    # final results: mean [min - max] over seeds
+    metrics = list(dict.fromkeys(m for group in runs.values() for final, _, _ in group for m in final))
+    width = max(len(name) for name in groups) + 2
+    lines.append(f"final results, mean [min - max] over seeds ({title})")
+    lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in metrics))
+    for name, group in runs.items():
+        cells = []
+        for m in metrics:
+            values = [final[m] for final, _, _ in group if m in final]
+            cells.append(f"{sum(values) / len(values):.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(22))
+        lines.append(name.ljust(width) + "".join(cells))
+
+    # first evaluation step at which each run reaches the threshold
+    acc_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev in group for m in ev if m.startswith("acc")))
+    if acc_metrics:
+        lines.append(f"\nfirst evaluation step with accuracy >= {threshold} (one entry per seed, '-' = never)")
+        lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in acc_metrics))
+        for name, group in runs.items():
+            cells = []
+            for m in acc_metrics:
+                steps = []
+                for _, _, ev in group:
+                    reached = [step for step, value in sorted(ev.get(m, {}).items()) if value >= threshold]
+                    steps.append(str(reached[0]) if reached else "-")
+                cells.append(" ".join(steps).rjust(22))
+            lines.append(name.ljust(width) + "".join(cells))
+
+    with open(os.path.join(out_dir, "results_seeds.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n" + "\n".join(lines))
+
+    # training loss: mean + range
+    fig, ax = plt.subplots(figsize=(6, 4))
+    for name, group in runs.items():
+        plot_mean_and_range(ax, [loss for _, loss, _ in group], name)
+    ax.set_yscale("log")
+    ax.set_xlabel("optimizer step")
+    ax.set_ylabel("training loss (per target token)")
+    ax.set_title(title)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "loss_seeds.png"))
+    plt.close(fig)
+
+    # evaluation during training: one panel per metric, mean + range
+    eval_metrics = list(dict.fromkeys(m for group in runs.values() for _, _, ev in group for m in ev))
+    if eval_metrics:
+        fig, axes = plt.subplots(1, len(eval_metrics), figsize=(4 * len(eval_metrics), 3.5), squeeze=False)
+        for ax, metric in zip(axes[0], eval_metrics):
+            for name, group in runs.items():
+                curves = [ev[metric] for _, _, ev in group if metric in ev]
+                if curves:
+                    plot_mean_and_range(ax, curves, name)
+            ax.set_title(metric)
+            ax.set_xlabel("optimizer step")
+            if metric.startswith("acc"):
+                ax.set_ylim(-0.05, 1.05)
+            else:
+                ax.set_yscale("log")
+            ax.grid(alpha=0.3)
+        axes[0][0].legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "eval_seeds.png"))
+        plt.close(fig)
+
+    # final accuracy vs test length: mean + range
+    final_acc = [m for m in metrics if m.startswith("acc_len")]
+    if final_acc:
+        fig, ax = plt.subplots(figsize=(6, 4))
+        for name, group in runs.items():
+            curves = [{int(m.removeprefix("acc_len")): final[m] for m in final_acc if m in final} for final, _, _ in group]
+            plot_mean_and_range(ax, curves, name)
+        if title in TASKS:
+            ax.axvline(max(TASKS[title][1]), color="gray", linestyle="--", label="longest training length")
+        ax.set_ylim(-0.05, 1.05)
+        ax.set_xlabel("test length")
+        ax.set_ylabel("exact-match accuracy")
+        ax.set_title(title)
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=8)
+        fig.tight_layout()
+        fig.savefig(os.path.join(out_dir, "accuracy_seeds.png"))
+        plt.close(fig)
+
+    print(f"wrote {out_dir}/results_seeds.txt and the *_seeds.png plots")
+
+
 if __name__ == "__main__":
     # ------------------------------------------------------------ settings
     CORPUS = "recall"
     LOSS_ON = "answers"
-    RUN_DIRS = [f"runs/{CORPUS}_causal_{LOSS_ON}", f"runs/{CORPUS}_bidirectional_{LOSS_ON}"]
+    ATTENTIONS = ["causal", "bidirectional"]
+    SEEDS = [0, 1, 2]
+    THRESHOLD = 0.9                       # for "first step with accuracy >= THRESHOLD"
     OUT_DIR = f"results/{CORPUS}_{LOSS_ON}"
 
-    compare_runs(RUN_DIRS, OUT_DIR, title=CORPUS)
+    # one group of runs per configuration, one run per seed (folder names as in experiment.py / run_all.py)
+    groups = {f"{CORPUS}_{attention}_{LOSS_ON}": [f"runs/{CORPUS}_{attention}_{LOSS_ON}_seed{seed}" for seed in SEEDS]
+              for attention in ATTENTIONS}
+    compare_runs([d for run_dirs in groups.values() for d in run_dirs], OUT_DIR, title=CORPUS)  # every run
+    compare_seeds(groups, OUT_DIR, title=CORPUS, threshold=THRESHOLD)                          # mean + range
