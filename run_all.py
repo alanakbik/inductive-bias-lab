@@ -6,6 +6,23 @@ evaluate it. Then, per task (via compare.py):
   - the learning-rate sweep: the best learning rate for every attention type
   - best vs. best: every attention type at ITS best learning rate, summarised over seeds
 Set the variables below and run:  python run_all.py
+
+Running in parallel (several processes, on one or more GPUs)
+------------------------------------------------------------
+The models are small, so one run leaves a large GPU mostly idle. Instead, start NUM_SHARDS
+processes; process SHARD trains every NUM_SHARDS-th run. SHARD is the only setting that comes
+from outside (an environment variable), because it is the one thing that differs between the
+processes. Example with NUM_SHARDS = 8 on two GPUs (4 processes per GPU):
+
+    python tasks.py                                      # create the data once, before starting
+    for i in 0 1 2 3 4 5 6 7; do
+      OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES=$((i % 2)) SHARD=$i python run_all.py &
+    done
+    wait
+    python run_all.py                                    # without SHARD: only the comparison is left
+
+Without SHARD, run_all.py trains every run that is not finished yet (all of them on the first
+call) and then writes the comparison.
 """
 
 import os
@@ -25,6 +42,7 @@ SEEDS = [0, 1, 2]                                  # ... and every configuration
 LOSS_ON = "answers"                                # "all" = language modelling, "answers" = prefix completion
 SELECT_METRIC = "acc_len16"                        # decides the best learning rate per attention type
 THRESHOLD = 0.9                                    # for "first step with accuracy >= THRESHOLD"
+NUM_SHARDS = 8                                     # number of parallel processes (only used if SHARD is set)
 
 # model hyperparameters (identical for all runs)
 ATTEND_ACROSS_LINES = False                        # False = document masking (attention only within a line)
@@ -35,48 +53,74 @@ N_HEADS = 4
 # training hyperparameters (identical for all runs, except the learning rate)
 CONTEXT_LENGTH = 127
 BATCH_SIZE = 32
-CHUNK_SIZE = {"causal": 32, "bidirectional": 4}   # memory only, does not change the result
+CHUNK_SIZE = {"causal": 32, "bidirectional": 32}  # windows per forward pass: memory only, the results are identical.
+                                                   # Lower it (e.g. bidirectional: 4) if the GPU runs out of memory.
 STEPS = 20000
 EVAL_EVERY = 1000
 
-# ------------------------------------------------------------------ runs
-for corpus_name in CORPORA:
-    corpus = Corpus(f"data/{corpus_name}")
-    families = {}  # attention type -> {learning rate: run folders, one per seed}
-    for attention in ATTENTIONS:
-        families[attention] = {}
-        for lr in LRS:
-            families[attention][lr] = []
-            for seed in SEEDS:
-                out_dir = f"runs/{corpus_name}_{attention}_{LOSS_ON}_lr{lr:g}_seed{seed}"
-                torch.manual_seed(seed)  # same seed -> causal and bidirectional start from the same weights
-                model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS,
-                                                         n_heads=N_HEADS, attention=attention,
-                                                         attend_across_lines=ATTEND_ACROSS_LINES)
-                Trainer(model, corpus).train(
-                    out_dir,
-                    loss_on=LOSS_ON,
-                    context_length=CONTEXT_LENGTH,
-                    batch_size=BATCH_SIZE,
-                    mini_batch_chunk_size=CHUNK_SIZE[attention],
-                    steps=STEPS,
-                    lr=lr,
-                    eval_every=EVAL_EVERY,
-                    seed=seed,           # same seed -> same windows in the same order
-                )
-                with open(os.path.join(out_dir, "final_results.tsv"), "w") as f:
-                    f.write("metric\tvalue\n")
-                    for length, lines in corpus.test_sets.items():
-                        f.write(f"acc_len{length}\t{model.evaluate_accuracy(lines):.4f}\n")
-                    if corpus.test_lines:
-                        f.write(f"test_ppl\t{model.evaluate_perplexity(corpus.test_lines, CONTEXT_LENGTH):.4f}\n")
-                families[attention][lr].append(out_dir)
+SHARD = int(os.environ["SHARD"]) if "SHARD" in os.environ else None
 
+
+def run_dir(corpus_name, attention, lr, seed):
+    return f"runs/{corpus_name}_{attention}_{LOSS_ON}_lr{lr:g}_seed{seed}"
+
+
+# ------------------------------------------------------------------ the list of all runs
+all_runs = [(corpus_name, attention, lr, seed)
+            for corpus_name in CORPORA for attention in ATTENTIONS for lr in LRS for seed in SEEDS]
+if SHARD is None:
+    my_runs = all_runs
+else:
+    my_runs = all_runs[SHARD::NUM_SHARDS]          # every NUM_SHARDS-th run, starting at SHARD
+    for corpus_name in CORPORA:                    # parallel processes must not generate the same files at once
+        if not os.path.exists(f"data/{corpus_name}/train.txt"):
+            raise SystemExit(f"data/{corpus_name} is missing: run `python tasks.py` once before starting the shards")
+    print(f"shard {SHARD} of {NUM_SHARDS}: {len(my_runs)} of {len(all_runs)} runs")
+
+# ------------------------------------------------------------------ training
+corpora = {}
+for corpus_name, attention, lr, seed in my_runs:
+    out_dir = run_dir(corpus_name, attention, lr, seed)
+    if os.path.exists(os.path.join(out_dir, "final_results.tsv")):
+        print(f"skipping {out_dir}: already finished")
+        continue
+    if corpus_name not in corpora:
+        corpora[corpus_name] = Corpus(f"data/{corpus_name}")
+    corpus = corpora[corpus_name]
+
+    torch.manual_seed(seed)  # same seed -> causal and bidirectional start from the same weights
+    model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS, n_heads=N_HEADS,
+                                             attention=attention, attend_across_lines=ATTEND_ACROSS_LINES)
+    Trainer(model, corpus).train(
+        out_dir,
+        loss_on=LOSS_ON,
+        context_length=CONTEXT_LENGTH,
+        batch_size=BATCH_SIZE,
+        mini_batch_chunk_size=CHUNK_SIZE[attention],
+        steps=STEPS,
+        lr=lr,
+        eval_every=EVAL_EVERY,
+        seed=seed,           # same seed -> same windows in the same order
+    )
+    with open(os.path.join(out_dir, "final_results.tsv"), "w") as f:
+        f.write("metric\tvalue\n")
+        for length, lines in corpus.test_sets.items():
+            f.write(f"acc_len{length}\t{model.evaluate_accuracy(lines):.4f}\n")
+        if corpus.test_lines:
+            f.write(f"test_ppl\t{model.evaluate_perplexity(corpus.test_lines, CONTEXT_LENGTH):.4f}\n")
+
+# ------------------------------------------------------------------ comparison (only in the single, non-sharded process)
+if SHARD is not None:
+    raise SystemExit(f"shard {SHARD} done. When all shards are finished, run `python run_all.py` for the comparison.")
+
+for corpus_name in CORPORA:
+    families = {attention: {lr: [run_dir(corpus_name, attention, lr, seed) for seed in SEEDS] for lr in LRS}
+                for attention in ATTENTIONS}
+    groups = {f"{attention}_lr{lr:g}": dirs for attention, by_lr in families.items() for lr, dirs in by_lr.items()}
     out_dir = f"results/{corpus_name}_{LOSS_ON}"
-    groups = {f"{attention}_lr{lr:g}": run_dirs for attention, by_lr in families.items() for lr, run_dirs in by_lr.items()}
-    compare_runs([d for run_dirs in groups.values() for d in run_dirs], out_dir, title=corpus_name)   # every run
-    compare_seeds(groups, out_dir, title=corpus_name, threshold=THRESHOLD)                           # every configuration
+    compare_runs([d for dirs in groups.values() for d in dirs], out_dir, title=corpus_name)        # every run
+    compare_seeds(groups, out_dir, title=corpus_name, threshold=THRESHOLD)                        # every configuration
     best = compare_learning_rates(families, out_dir, title=corpus_name, select_metric=SELECT_METRIC,
-                                  threshold=THRESHOLD)                                               # lr sweep
-    compare_seeds({f"{attention}_lr{lr:g} (best)": run_dirs for attention, (lr, run_dirs) in best.items()},
-                  os.path.join(out_dir, "best_lr"), title=corpus_name, threshold=THRESHOLD)          # best vs. best
+                                  threshold=THRESHOLD)                                            # lr sweep
+    compare_seeds({f"{attention}_lr{lr:g} (best)": dirs for attention, (lr, dirs) in best.items()},
+                  os.path.join(out_dir, "best_lr"), title=corpus_name, threshold=THRESHOLD)       # best vs. best

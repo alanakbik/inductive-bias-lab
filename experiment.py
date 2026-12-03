@@ -30,7 +30,8 @@ TARGET_PARAMS = None                  # e.g. 1_000_000: choose DIM automatically
 # training hyperparameters
 CONTEXT_LENGTH = 127                  # odd -> no padding when the bidirectional LM packs all targets
 BATCH_SIZE = 32                       # windows per optimizer step
-MINI_BATCH_CHUNK_SIZE = 4 if ATTENTION == "bidirectional" else 32   # windows per forward pass (memory only)
+MINI_BATCH_CHUNK_SIZE = 32            # windows per forward pass: memory only, the results are identical.
+                                      # Lower it (e.g. to 4 for bidirectional) if the GPU runs out of memory.
 STEPS = 20000
 LR = 3e-4
 WARMUP_STEPS = 500

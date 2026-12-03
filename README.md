@@ -68,6 +68,28 @@ python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt
 Each run folder contains `log.tsv` and `loss.png` (training loss), `eval.tsv` and `eval.png` (evaluation during training:
 task accuracy and/or validation perplexity), `final_results.tsv`, `model.pt` and `training_parameters.json`.
 
+## Running the full sweep in parallel
+
+The models are small, so a single run leaves a large GPU mostly idle. `run_all.py` can therefore be split over
+several processes: with `NUM_SHARDS = 8` at the top of the file, process `SHARD=i` trains every 8th run, starting at
+run `i`. Several processes can share one GPU:
+
+```bash
+python tasks.py                                      # create the data once, before starting
+for i in 0 1 2 3 4 5 6 7; do                         # 8 processes, 4 per GPU
+  OMP_NUM_THREADS=2 CUDA_VISIBLE_DEVICES=$((i % 2)) SHARD=$i python run_all.py &
+done
+wait
+python run_all.py                                    # without SHARD: skips finished runs, writes the comparison
+```
+
+- `CUDA_VISIBLE_DEVICES` decides which GPU a process sees (it then appears as `cuda:0` inside the process).
+  Add `CUDA_DEVICE_ORDER=PCI_BUS_ID` to use the same numbering as `nvidia-smi`.
+- Each process also needs a CPU core. Increase the number of processes as long as GPU utilisation in `nvidia-smi` keeps rising.
+- Finished runs (with a `final_results.tsv`) are skipped, so an interrupted sweep can simply be restarted.
+- `CHUNK_SIZE` only affects memory, not the results. On large GPUs, the whole batch fits into one forward pass;
+  lower it for the bidirectional model if memory runs out.
+
 ## How the pieces fit together
 
 ```python
