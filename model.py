@@ -35,7 +35,7 @@ The model, in two layers.
    works with DDP / accelerate / torch.compile.
 
    Evaluation: evaluate_accuracy(lines) for tasks (exact match after "="),
-               evaluate_perplexity(lines) for held-out text.
+               evaluate_loss(lines) / evaluate_perplexity(lines) for held-out lines.
 """
 
 import math
@@ -286,6 +286,10 @@ class TransformerLM(nn.Module):
         self.attention = attention
         self.attend_across_lines = attend_across_lines
         self.network = Transformer(len(self.vocab), dim, n_layers, n_heads)
+        # compute counter: token positions (incl. padding) processed by the network in forward(), summed
+        # over all calls. Every row has the same length n, so this is proportional to the FLOPs (about
+        # 6 * parameters * tokens for forward + backward, plus attention) and independent of the hardware.
+        self.forward_tokens = 0
 
     @classmethod
     def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal",
@@ -320,6 +324,7 @@ class TransformerLM(nn.Module):
                 attn_mask = attn_mask & (start[:, :, None] == start[:, None, :])   # ... only within the line
                 positions = positions - start                                      # ... positions per line
             logits = self.network(inputs, attn_mask, positions)                    # (b, n, V)
+            self.forward_tokens += inputs.numel()
             loss_sum = F.cross_entropy(logits[target_mask], targets[target_mask], reduction="sum")
             return loss_sum, int(target_mask.sum())
 
@@ -332,6 +337,7 @@ class TransformerLM(nn.Module):
                 pack_bidirectional(sequences, target_mask, prefix_start, self.pad_id)   # one prefix per target
             attn_mask = segment_ids[:, :, None] == segment_ids[:, None, :]         # attend within own prefix
             logits = self.network(tokens, attn_mask, positions)                    # (rows, n, V)
+            self.forward_tokens += tokens.numel()
             pred_logits = logits[pred_row, pred_col]                               # (num_targets, V)
             loss_sum = F.cross_entropy(pred_logits, pred_target, reduction="sum")
             return loss_sum, len(pred_target)
@@ -401,14 +407,15 @@ class TransformerLM(nn.Module):
         return num_correct / len(examples)
 
     @torch.no_grad()
-    def evaluate_perplexity(self, lines, context_length=127, loss_on="all", batch_size=8):
+    def evaluate_loss(self, lines, context_length=127, loss_on="all", batch_size=8):
         """
-        Perplexity on held-out text: exp(mean cross-entropy per target token).
-        The text becomes one token stream (as in training), which is cut into consecutive windows
+        Mean cross-entropy per target token on held-out lines (same units as the training loss).
+        The lines become one token stream (as in training), which is cut into consecutive windows
         of context_length + 1 tokens that overlap by one token, so every token except the first
         is predicted exactly once. Each window goes through forward(), exactly like in training,
         so this works for both attention types.
-        loss_on="answers" only counts the tokens after "=" (answer perplexity for tasks).
+        loss_on="answers" only counts the tokens after "=", and only for lines that begin inside
+        the window: an answer whose prompt started in the previous window can't be predicted.
         """
         was_training = self.training
         self.eval()
@@ -425,8 +432,12 @@ class TransformerLM(nn.Module):
         total_loss, total_targets = 0.0, 0
         for batch_starts, length in batches:
             window = torch.tensor(batch_starts)[:, None] + torch.arange(length)
-            target_mask = answer_flags[window][:, 1:] if loss_on == "answers" else None
-            if target_mask is not None:
+            target_mask = None                                        # all targets (language modelling)
+            if loss_on == "answers":
+                inputs = tokens[window][:, :-1]
+                start = line_starts(inputs, self.eol_id)
+                line_begins_in_window = inputs.gather(1, start) == self.eol_id
+                target_mask = answer_flags[window][:, 1:] & line_begins_in_window
                 if not target_mask.any():
                     continue
                 target_mask = target_mask.to(device)
@@ -435,7 +446,11 @@ class TransformerLM(nn.Module):
             total_targets += num_targets
 
         self.train(was_training)
-        return math.exp(total_loss / total_targets)
+        return total_loss / total_targets
+
+    def evaluate_perplexity(self, lines, context_length=127, loss_on="all", batch_size=8):
+        """Perplexity on held-out text: exp(mean cross-entropy per target token), see evaluate_loss."""
+        return math.exp(self.evaluate_loss(lines, context_length, loss_on, batch_size))
 
     def show_batch(self, sequence, target_mask=None):
         """Print how ONE training window (n+1 token ids) is turned into inputs, masks and targets.

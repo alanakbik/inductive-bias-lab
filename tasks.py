@@ -26,7 +26,7 @@ Adding a task
 
 Usage
 -----
-    python tasks.py      # writes data/<task>/train.txt and test_len*.txt for all tasks
+    python tasks.py      # writes data/<task>/train.txt, valid.txt and test_len*.txt for all tasks
 """
 
 import os
@@ -87,8 +87,16 @@ TASKS = {
 }
 
 
-def write_task_data(task_name, out_dir="data", num_train=50_000, num_test=500, seed=0):
-    """Write data/<task>/train.txt and one data/<task>/test_len<L>.txt per test length."""
+def write_task_data(task_name, out_dir="data", num_train=1_000_000, num_valid=2_000, num_test=500, seed=0):
+    """
+    Write data/<task>/train.txt, valid.txt and one test_len<L>.txt per test length.
+
+    train.txt is large on purpose: a run sees millions of examples, and with a small training set
+    every example would be repeated many times, so a model could MEMORISE the answers instead of
+    learning the task (training loss near zero, test accuracy at chance).
+    valid.txt contains new examples from the same distribution as train.txt: the gap between the
+    loss on training examples and on valid.txt shows whether a model memorises.
+    """
     task_fn, train_lengths, test_lengths = TASKS[task_name]
     rng = random.Random(seed)
     task_dir = os.path.join(out_dir, task_name)
@@ -100,6 +108,12 @@ def write_task_data(task_name, out_dir="data", num_train=50_000, num_test=500, s
             prompt, answer = task_fn(rng, rng.choice(train_lengths))
             f.write(f"{prompt} {answer}\n")
 
+    # validation data: new examples, same length distribution as the training data
+    with open(os.path.join(task_dir, "valid.txt"), "w") as f:
+        for _ in range(num_valid):
+            prompt, answer = task_fn(rng, rng.choice(train_lengths))
+            f.write(f"{prompt} {answer}\n")
+
     # test data: one file per length, same line format
     for length in test_lengths:
         with open(os.path.join(task_dir, f"test_len{length}.txt"), "w") as f:
@@ -107,16 +121,18 @@ def write_task_data(task_name, out_dir="data", num_train=50_000, num_test=500, s
                 prompt, answer = task_fn(rng, length)
                 f.write(f"{prompt} {answer}\n")
 
-    print(f"wrote {task_dir}/train.txt ({num_train} lines) and test files for lengths {test_lengths}")
+    print(f"wrote {task_dir}/train.txt ({num_train} lines), valid.txt ({num_valid} lines) "
+          f"and test files for lengths {test_lengths}")
 
 
 if __name__ == "__main__":
     # ------------------------------------------------------------ settings
     TASK_NAMES = list(TASKS)  # or e.g. ["recall"]
     OUT_DIR = "data"
-    NUM_TRAIN = 50_000        # training lines per task
+    NUM_TRAIN = 1_000_000     # training lines per task (large, so that examples are rarely repeated)
+    NUM_VALID = 2_000         # held-out lines from the training distribution (to detect memorisation)
     NUM_TEST = 500            # test lines per test length
     SEED = 0
 
     for name in TASK_NAMES:
-        write_task_data(name, OUT_DIR, NUM_TRAIN, NUM_TEST, SEED)
+        write_task_data(name, OUT_DIR, NUM_TRAIN, NUM_VALID, NUM_TEST, SEED)
