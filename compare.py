@@ -6,6 +6,9 @@ Compare finished runs.
   compare_seeds(groups, ...)    runs of the same configuration with different seeds, summarised:
                                 mean and range (min-max) over seeds, and the step at which each
                                 run first reaches an accuracy threshold
+  compare_learning_rates(...)   the learning-rate sweep: for every model (e.g. attention type),
+                                which learning rate works best -- so that each model is compared
+                                at ITS best learning rate, not at one that happens to suit the other
 
 Reads final_results.tsv, log.tsv and eval.tsv from every run folder.
 Set the variables below and run:  python compare.py
@@ -228,17 +231,82 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
     print(f"wrote {out_dir}/results_seeds.txt and the *_seeds.png plots")
 
 
+def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16", threshold=0.9):
+    """
+    families: {model (e.g. attention type): {learning rate: [run_dir for every seed]}}.
+    For every model, picks the learning rate with the best mean final `select_metric` over seeds
+    (higher is better for accuracies, lower for perplexities). Writes learning_rates.txt and
+    learning_rates.png (final select_metric vs. learning rate: mean + range over seeds).
+    Returns {model: (best learning rate, its run_dirs)}.
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    higher_is_better = not select_metric.endswith("ppl")
+    best = {}
+    width = max(len(str(model)) for model in families) + 2
+    lines = [f"learning rates: final {select_metric}, mean [min - max] over seeds ({title})",
+             "model".ljust(width) + "lr".rjust(10) + select_metric.rjust(24) + f"   first step with {select_metric} >= {threshold}"]
+    curves = {}  # model -> one {learning rate: final value} dict per seed
+    for model, by_lr in families.items():
+        means = {}
+        curves[model] = [dict() for _ in next(iter(by_lr.values()))]
+        for lr, run_dirs in by_lr.items():
+            runs = [load_run(d) for d in run_dirs]
+            values = [final[select_metric] for final, _, _ in runs]
+            means[lr] = sum(values) / len(values)
+            for seed_curve, value in zip(curves[model], values):
+                seed_curve[lr] = value
+            steps = []
+            for _, _, ev in runs:
+                reached = [s for s, v in sorted(ev.get(select_metric, {}).items()) if v >= threshold]
+                steps.append(str(reached[0]) if reached else "-")
+            lines.append(str(model).ljust(width) + f"{lr:10g}" +
+                         f"{means[lr]:.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(24) + "   " + " ".join(steps))
+        best_lr = (max if higher_is_better else min)(means, key=means.get)
+        best[model] = (best_lr, by_lr[best_lr])
+        lines.append(" " * width + f"-> best learning rate for {model}: {best_lr:g}")
+
+    with open(os.path.join(out_dir, "learning_rates.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print("\n" + "\n".join(lines))
+
+    fig, ax = plt.subplots(figsize=(6, 4))
+    for model, seed_curves in curves.items():
+        plot_mean_and_range(ax, seed_curves, str(model))
+    ax.set_xscale("log")
+    if select_metric.endswith("ppl"):
+        ax.set_yscale("log")
+    else:
+        ax.set_ylim(-0.05, 1.05)
+    ax.set_xlabel("learning rate")
+    ax.set_ylabel(f"final {select_metric}")
+    ax.set_title(title)
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "learning_rates.png"))
+    plt.close(fig)
+    return best
+
+
 if __name__ == "__main__":
     # ------------------------------------------------------------ settings
     CORPUS = "recall"
     LOSS_ON = "answers"
     ATTENTIONS = ["causal", "bidirectional"]
+    LRS = [1e-4, 3e-4, 1e-3]
     SEEDS = [0, 1, 2]
+    SELECT_METRIC = "acc_len16"           # decides the best learning rate (use "test_ppl" for text corpora)
     THRESHOLD = 0.9                       # for "first step with accuracy >= THRESHOLD"
     OUT_DIR = f"results/{CORPUS}_{LOSS_ON}"
 
-    # one group of runs per configuration, one run per seed (folder names as in experiment.py / run_all.py)
-    groups = {f"{CORPUS}_{attention}_{LOSS_ON}": [f"runs/{CORPUS}_{attention}_{LOSS_ON}_seed{seed}" for seed in SEEDS]
-              for attention in ATTENTIONS}
+    # run folders as in experiment.py / run_all.py: one per attention type, learning rate and seed
+    families = {attention: {lr: [f"runs/{CORPUS}_{attention}_{LOSS_ON}_lr{lr:g}_seed{seed}" for seed in SEEDS]
+                            for lr in LRS}
+                for attention in ATTENTIONS}
+    groups = {f"{attention}_lr{lr:g}": run_dirs for attention, by_lr in families.items() for lr, run_dirs in by_lr.items()}
+
     compare_runs([d for run_dirs in groups.values() for d in run_dirs], OUT_DIR, title=CORPUS)  # every run
-    compare_seeds(groups, OUT_DIR, title=CORPUS, threshold=THRESHOLD)                          # mean + range
+    compare_seeds(groups, OUT_DIR, title=CORPUS, threshold=THRESHOLD)                          # every configuration
+    best = compare_learning_rates(families, OUT_DIR, title=CORPUS, select_metric=SELECT_METRIC, threshold=THRESHOLD)
+    compare_seeds({f"{attention}_lr{lr:g} (best)": run_dirs for attention, (lr, run_dirs) in best.items()},
+                  os.path.join(OUT_DIR, "best_lr"), title=CORPUS, threshold=THRESHOLD)      # best vs. best

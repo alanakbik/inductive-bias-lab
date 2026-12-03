@@ -30,10 +30,10 @@ tasks learnable (see "Things worth knowing"). On WikiText, `LOSS_ON = "all"` is 
 | `tasks.py` | task generators (`TASKS`) and `write_task_data`; data is written as plain text files |
 | `corpus.py` | `Corpus`: training stream, answer flags, test sets, valid/test text and vocabulary |
 | `model.py` | `Transformer` (the Llama network) and `TransformerLM` (attention type, document masking, packing, loss, generation, evaluation, save/load) |
-| `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay, gradient accumulation, evaluation during training, logging) |
+| `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay with PyTorch's `LinearLR` / `CosineAnnealingLR`, gradient accumulation, evaluation during training, logging) |
 | `experiment.py` | **one run**: settings at the top, then training and final evaluation |
-| `run_all.py` | all tasks × attention types × seeds, followed by a comparison per task |
-| `compare.py` | `compare_runs`: table and plots for every run individually; `compare_seeds`: mean and range over seeds, and the step at which each run reaches an accuracy threshold |
+| `run_all.py` | all tasks × attention types × learning rates × seeds, followed by a comparison per task |
+| `compare.py` | `compare_runs`: every run individually; `compare_seeds`: mean and range over seeds, and the step at which each run reaches an accuracy threshold; `compare_learning_rates`: the best learning rate per attention type |
 | `prepare_wikitext.py` | downloads WikiText-2/103 into `data/wikitext2/` (needs `pip install datasets`) |
 | `check_packing.py` | sanity checks: packing reproduces the causal LM (with and without document masking), and the chunk size doesn't change gradients |
 | `check_against_hf.py` | optional: our network and HF `LlamaForCausalLM` give identical logits |
@@ -50,11 +50,13 @@ python experiment.py      # CORPUS = "recall", ATTENTION = "causal", LOSS_ON = "
 python compare.py         # tables + plots in results/recall_answers/
 ```
 
-Run folders are named `runs/<corpus>_<attention>_<loss_on>_seed<seed>`. `compare.py` writes two kinds of output:
+Run folders are named `runs/<corpus>_<attention>_<loss_on>_lr<lr>_seed<seed>`. `compare.py` writes three kinds of output:
 - **every run individually:** `results.txt`, `accuracy.png`, `loss.png`, `eval.png`
 - **summarised over seeds:** `results_seeds.txt` (mean [min–max] of the final results, plus the first evaluation step
   at which each run reaches the accuracy threshold) and `accuracy_seeds.png`, `loss_seeds.png`, `eval_seeds.png`
   (mean as a line, range over seeds as a shaded band)
+- **the learning-rate sweep:** `learning_rates.txt` / `learning_rates.png` (final accuracy vs. learning rate, best learning
+  rate per attention type), and in `best_lr/` the comparison of every attention type at **its own** best learning rate
 
 Missing task data is generated automatically. For WikiText:
 
@@ -132,6 +134,10 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   model B", run several seeds (`SEEDS` in `run_all.py`) and look at `results_seeds.txt` and `eval_seeds.png`. The same
   seed gives both attention types identical starting weights and identical data, but the same start can still be
   lucky for one architecture and unlucky for the other.
+- **Compare architectures at their own best learning rate.** The same number of parameters doesn't mean the same optimal
+  hyperparameters: causal and bidirectional attention produce different gradient statistics, even on identical data and
+  targets. A single fixed learning rate can favour one of them by accident. `run_all.py` therefore sweeps `LRS`, and
+  `best_lr/` compares best against best.
 - **The loss does not go to zero with `LOSS_ON = "all"`.** Watch the accuracy on the answers, not the absolute loss.
 - **Packing.** With `LOSS_ON = "all"` and without document masking, the prefixes have lengths 1 … n and pack into
   exactly n//2 + 1 rows, with no padding for odd n. With answers-only targets or document masking, the prefixes

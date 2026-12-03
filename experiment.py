@@ -19,7 +19,6 @@ CORPUS = "recall"                     # a folder in data/ (generated automatical
 ATTENTION = "causal"                  # "causal" or "bidirectional"
 LOSS_ON = "answers"                   # "all" = language modelling, "answers" = prefix completion (tasks only)
 SEED = 0                              # model initialisation and data order
-OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_seed{SEED}"
 
 # model hyperparameters
 ATTEND_ACROSS_LINES = False           # False = document masking: attention only within a line (= example)
@@ -38,6 +37,8 @@ WARMUP_STEPS = 500
 MIN_LR_RATIO = 0.1
 WEIGHT_DECAY = 0.1
 EVAL_EVERY = 1000                     # evaluate during training (accuracy on test sets, valid perplexity)
+
+OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_lr{LR:g}_seed{SEED}"
 
 SHOW_BATCH = False                    # print how one short window is processed, then stop
 
