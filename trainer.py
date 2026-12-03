@@ -1,21 +1,31 @@
 """
-The training routine. It works for any model whose forward() takes raw token windows and
-returns (summed loss, number of targets). It knows nothing about attention types.
+The training routine. It works for any model whose forward(sequences, target_mask) returns
+(summed loss, number of targets). It knows nothing about attention types.
 
     trainer = Trainer(model, corpus)
-    trainer.train("runs/recall_causal", context_length=127, batch_size=32, steps=3000, ...)
+    trainer.train("runs/recall_causal", loss_on="answers", context_length=127, batch_size=32, ...)
+
+loss_on decides what the model is trained on:
+    "all"       language modelling: every token of the window is a target
+    "answers"   prefix completion: only the tokens after "=" (the answer and its <eol>) are targets;
+                the prompt is part of the input but never predicted
 
 What every model gets, per optimizer step:
-  - the same batch_size sequences of context_length + 1 tokens (same seed -> same order)
-  - the same batch_size * context_length target tokens
+  - the same batch_size windows of context_length + 1 tokens (same seed -> same order)
+  - the same targets (same loss_on)
   - the same loss normalisation: summed loss / number of targets in the whole mini-batch
 
-mini_batch_chunk_size splits the mini-batch into chunks of sequences that are processed one
-after the other, with the gradients added up (gradient accumulation). It only controls memory:
-the gradient is the same for every chunk size. The bidirectional LM packs every sequence into
-context_length//2 + 1 rows, so it needs much smaller chunks than the causal LM.
+mini_batch_chunk_size splits the mini-batch into chunks of windows that are processed one after
+the other, with the gradients added up (gradient accumulation). It only controls memory: the
+gradient is the same for every chunk size. The bidirectional LM turns every target into its own
+prefix (packed up to two per row), so it needs much smaller chunks than the causal LM.
 
-Output in out_dir: log.tsv (loss curve as text), loss.png, model.pt, training_parameters.json
+Every eval_every steps the model is evaluated on whatever the corpus has:
+  - exact-match accuracy on every task test set (test_len*.txt)
+  - perplexity on valid.txt
+
+Output in out_dir: log.tsv + loss.png (training loss), eval.tsv + eval.png (evaluation during
+training), model.pt, training_parameters.json
 """
 
 import json
@@ -37,19 +47,23 @@ class Trainer:
     def train(
         self,
         out_dir,
-        context_length=127,         # n: tokens per training sequence (odd n -> no padding in bidirectional packing)
-        batch_size=32,              # sequences per optimizer step
-        mini_batch_chunk_size=32,   # sequences per forward pass (memory only, see above)
-        steps=3000,                 # optimizer steps
-        lr=1e-3,                    # peak learning rate
-        warmup_steps=200,           # linear warmup from 0 to lr
+        loss_on="all",              # "all" (language modelling) or "answers" (prefix completion)
+        context_length=127,         # n: tokens per training window (odd n -> no padding when packing all targets)
+        batch_size=32,              # windows per optimizer step
+        mini_batch_chunk_size=32,   # windows per forward pass (memory only, see above)
+        steps=20000,                # optimizer steps
+        lr=3e-4,                    # peak learning rate
+        warmup_steps=500,           # linear warmup from 0 to lr
         min_lr_ratio=0.1,           # cosine decay from lr down to min_lr_ratio * lr
         weight_decay=0.1,
         grad_clip=1.0,
-        log_every=50,
-        seed=0,                     # data order; the same seed gives every model the same sequences
+        log_every=100,              # write the training loss every log_every steps
+        eval_every=1000,            # evaluate every eval_every steps (0 = only at the end)
+        eval_examples=200,          # test lines per task test set used during training
+        seed=0,                     # data order; the same seed gives every model the same windows
         device="cuda" if torch.cuda.is_available() else "cpu",
     ):
+        assert loss_on in ("all", "answers"), loss_on
         training_parameters = {k: v for k, v in locals().items() if k != "self"}
         os.makedirs(out_dir, exist_ok=True)
         with open(os.path.join(out_dir, "training_parameters.json"), "w") as f:
@@ -70,12 +84,13 @@ class Trainer:
 
         print(self.corpus)
         print(model)
-        print(f"each optimizer step: {batch_size} sequences x {n} targets = {batch_size * n} target tokens, "
-              f"in {math.ceil(batch_size / mini_batch_chunk_size)} chunk(s) of <= {mini_batch_chunk_size} sequences")
+        print(f"loss on: {loss_on} | each optimizer step: {batch_size} windows of {n} predictions, "
+              f"in {math.ceil(batch_size / mini_batch_chunk_size)} chunk(s) of <= {mini_batch_chunk_size} windows")
 
         log_file = open(os.path.join(out_dir, "log.tsv"), "w")
-        log_file.write("step\ttarget_tokens_seen\tloss\tlr\tseconds\n")
-        logged_steps, logged_losses, running_loss = [], [], 0.0
+        log_file.write("step\ttargets_seen\tloss\tlr\tseconds\n")
+        loss_history, eval_history = [], []   # (step, loss) and (step, {metric: value})
+        running_loss, running_steps, targets_seen = 0.0, 0, 0
         t0 = time.time()
 
         # ------------------------------------------------------------------ training loop
@@ -90,15 +105,23 @@ class Trainer:
             for group in optimizer.param_groups:
                 group["lr"] = current_lr
 
-            seqs = self.corpus.sample_sequences(batch_size, n, data_rng).to(device)   # (B, n+1)
-            num_targets = batch_size * n                                              # same for every model
+            # the same windows and targets for every model
+            seqs, answer_flags = self.corpus.sample_sequences(batch_size, n, data_rng)  # (B, n+1) each
+            if loss_on == "all":
+                target_mask = torch.ones(batch_size, n, dtype=torch.bool)           # predict every token
+            else:
+                target_mask = answer_flags[:, 1:]                                   # predict only answers
+            seqs, target_mask = seqs.to(device), target_mask.to(device)
+            num_targets = int(target_mask.sum())
             optimizer.zero_grad()
 
             step_loss = 0.0
-            for chunk in seqs.split(mini_batch_chunk_size):      # gradient accumulation over chunks
-                loss_sum, _ = model(chunk)                        # the model decides how to process a sequence
-                loss = loss_sum / num_targets                     # normalise by the WHOLE mini-batch
-                loss.backward()                                   # gradients add up across chunks
+            for chunk, chunk_mask in zip(seqs.split(mini_batch_chunk_size), target_mask.split(mini_batch_chunk_size)):
+                if not chunk_mask.any():
+                    continue                                    # nothing to learn in this chunk
+                loss_sum, _ = model(chunk, chunk_mask)          # the model decides how to process a window
+                loss = loss_sum / num_targets                   # normalise by the WHOLE mini-batch
+                loss.backward()                                 # gradients add up across chunks
                 step_loss += loss.item()
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
@@ -106,26 +129,38 @@ class Trainer:
 
             # ---------------------------------------------------------------- logging
             running_loss += step_loss
+            running_steps += 1
+            targets_seen += num_targets
             if (step + 1) % log_every == 0 or step + 1 == steps:
-                avg_loss = running_loss / ((step % log_every) + 1)
-                running_loss = 0.0
+                avg_loss = running_loss / running_steps
+                running_loss, running_steps = 0.0, 0
                 seconds = time.time() - t0
-                log_file.write(f"{step + 1}\t{(step + 1) * num_targets}\t{avg_loss:.5f}\t{current_lr:.6f}\t{seconds:.1f}\n")
+                log_file.write(f"{step + 1}\t{targets_seen}\t{avg_loss:.5f}\t{current_lr:.6f}\t{seconds:.1f}\n")
                 log_file.flush()
-                logged_steps.append(step + 1)
-                logged_losses.append(avg_loss)
-                save_loss_plot(os.path.join(out_dir, "loss.png"), logged_steps, logged_losses,
-                               os.path.basename(os.path.normpath(out_dir)))
+                loss_history.append((step + 1, avg_loss))
+                save_loss_plot(os.path.join(out_dir, "loss.png"), loss_history, os.path.basename(os.path.normpath(out_dir)))
                 print(f"step {step + 1:6d} | loss {avg_loss:.4f} | lr {current_lr:.2e} | {seconds:.0f}s")
+
+            # ---------------------------------------------------------------- evaluation
+            if (eval_every and (step + 1) % eval_every == 0) or step + 1 == steps:
+                metrics = {}
+                for length, lines in self.corpus.test_sets.items():
+                    metrics[f"acc_len{length}"] = model.evaluate_accuracy(lines[:eval_examples])
+                if self.corpus.valid_lines:
+                    metrics["valid_ppl"] = model.evaluate_perplexity(self.corpus.valid_lines, context_length=n)
+                if metrics:
+                    eval_history.append((step + 1, metrics))
+                    save_eval(out_dir, eval_history)
+                    print(f"  eval at step {step + 1}: " + "  ".join(f"{k} {v:.3f}" for k, v in metrics.items()))
 
         log_file.close()
         model.save(os.path.join(out_dir, "model.pt"))
         print(f"saved model and logs to {out_dir}")
 
 
-def save_loss_plot(path, steps, losses, title):
+def save_loss_plot(path, loss_history, title):
     plt.figure(figsize=(6, 4))
-    plt.plot(steps, losses)
+    plt.plot([s for s, _ in loss_history], [l for _, l in loss_history])
     plt.yscale("log")
     plt.xlabel("optimizer step")
     plt.ylabel("training loss (per target token)")
@@ -134,3 +169,32 @@ def save_loss_plot(path, steps, losses, title):
     plt.tight_layout()
     plt.savefig(path)
     plt.close()
+
+
+def save_eval(out_dir, eval_history):
+    """Write all evaluations so far to eval.tsv and plot them in eval.png
+    (accuracies in one panel, perplexities in another)."""
+    names = list(eval_history[0][1])
+    with open(os.path.join(out_dir, "eval.tsv"), "w") as f:
+        f.write("step\t" + "\t".join(names) + "\n")
+        for step, metrics in eval_history:
+            f.write(f"{step}\t" + "\t".join(f"{metrics[k]:.4f}" for k in names) + "\n")
+
+    panels = [[k for k in names if k.startswith("acc")], [k for k in names if k.endswith("ppl")]]
+    panels = [p for p in panels if p]
+    fig, axes = plt.subplots(1, len(panels), figsize=(6 * len(panels), 4), squeeze=False)
+    for ax, panel in zip(axes[0], panels):
+        for name in panel:
+            ax.plot([s for s, _ in eval_history], [m[name] for _, m in eval_history], marker="o", label=name)
+        ax.set_xlabel("optimizer step")
+        ax.set_ylabel("exact-match accuracy" if panel[0].startswith("acc") else "perplexity")
+        if panel[0].startswith("acc"):
+            ax.set_ylim(-0.05, 1.05)
+        else:
+            ax.set_yscale("log")
+        ax.grid(alpha=0.3)
+        ax.legend()
+    fig.suptitle(os.path.basename(os.path.normpath(out_dir)))
+    fig.tight_layout()
+    fig.savefig(os.path.join(out_dir, "eval.png"))
+    plt.close(fig)

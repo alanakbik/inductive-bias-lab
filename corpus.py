@@ -1,16 +1,31 @@
 """
-The data of one task: training lines, test lines and the vocabulary.
+The data of one corpus: a folder with plain text files, one example / paragraph per line.
+
+    data/recall/                          data/wikitext2/
+        train.txt                             train.txt
+        test_len4.txt, test_len8.txt ...      valid.txt
+                                              test.txt
 
     corpus = Corpus("data/recall")
     corpus.train_lines     ["a 4 k 7 ? k = 7", ...]
-    corpus.test_sets       {4: [lines], 8: [lines], ...}   (from test_len4.txt, test_len8.txt, ...)
-    corpus.vocab           ["<pad>", "<eol>", "0", "1", ..., "z"]   (id -> token)
-    corpus.train_stream    all training lines as ONE tensor of token ids, <eol> after every line
+    corpus.test_sets       {4: [lines], 8: [lines], ...}   from test_len*.txt (task accuracy)
+    corpus.valid_lines     lines of valid.txt, if it exists  (perplexity)
+    corpus.test_lines      lines of test.txt, if it exists   (perplexity)
+    corpus.vocab           ["<pad>", "<eol>", "<unk>", ...]  (id -> token)
 
-Tokens are whitespace-separated words, so the vocabulary is simply the set of words in
-train.txt plus two special tokens:
-    <eol>  end of line, separates the examples in the token stream
-    <pad>  fills up rows that are not full (only needed for bidirectional packing)
+Tokens are whitespace-separated words. All training lines are concatenated into ONE token
+stream, as in LM pretraining, with an <eol> token before the first line and after every line:
+
+    <eol> a 4 k 7 ? k = 7 <eol> z 0 ? z = 0 <eol> ...
+
+Next to the token stream there is a stream of ANSWER FLAGS, which marks the tokens after the
+first "=" of a line, up to and including the <eol> that ends the line:
+
+    <eol> a 4 k 7 ? k = 7 <eol> z 0 ? z = 0 <eol>
+      0   0 0 0 0 0 0 0 1   1   0 0 0 0 0 1   1
+
+The trainer uses these flags when it trains with loss_on="answers" (prefix completion);
+with loss_on="all" (language modelling) every token is a target and the flags are ignored.
 
 If the folder does not exist and its name is a task in tasks.py, the data is generated first.
 """
@@ -23,40 +38,83 @@ import torch
 
 from tasks import TASKS, write_task_data
 
-PAD = "<pad>"
-EOL = "<eol>"
+PAD = "<pad>"  # fills up packed rows that are not full (bidirectional LM)
+EOL = "<eol>"  # end of line: separates the lines in the token stream
+UNK = "<unk>"  # tokens that do not occur in train.txt
+
+
+def encode_lines(lines, stoi):
+    """
+    Turn lines of text into the token stream, the answer flags and the line starts.
+        tokens        (L,) token ids:  <eol> line_1 <eol> line_2 <eol> ...
+        answer_flags  (L,) bool: True for tokens after the first "=" of their line (incl. the <eol>)
+        line_starts   positions of the <eol> tokens that begin a line (training windows start here)
+    """
+    tokens, answer_flags, line_starts = [stoi[EOL]], [False], []
+    for line in lines:
+        words = line.split()
+        line_starts.append(len(tokens) - 1)  # the <eol> just before this line
+        after_delimiter = False
+        for word in words:
+            tokens.append(stoi.get(word, stoi[UNK]))
+            answer_flags.append(after_delimiter)
+            if word == "=":
+                after_delimiter = True
+        tokens.append(stoi[EOL])
+        answer_flags.append(after_delimiter)  # the <eol> ends the answer
+    return torch.tensor(tokens), torch.tensor(answer_flags), torch.tensor(line_starts)
+
+
+def read_lines(path):
+    with open(path) as f:
+        return [line.strip() for line in f if line.strip()]
 
 
 class Corpus:
     def __init__(self, data_dir):
-        task_name = os.path.basename(os.path.normpath(data_dir))
-        if not os.path.exists(os.path.join(data_dir, "train.txt")) and task_name in TASKS:
-            write_task_data(task_name, out_dir=os.path.dirname(os.path.normpath(data_dir)) or ".")
+        self.name = os.path.basename(os.path.normpath(data_dir))
+        if not os.path.exists(os.path.join(data_dir, "train.txt")) and self.name in TASKS:
+            write_task_data(self.name, out_dir=os.path.dirname(os.path.normpath(data_dir)) or ".")
 
-        self.name = task_name
-        with open(os.path.join(data_dir, "train.txt")) as f:
-            self.train_lines = [line.strip() for line in f if line.strip()]
+        self.train_lines = read_lines(os.path.join(data_dir, "train.txt"))
 
+        # optional: held-out text for perplexity
+        valid_path, test_path = os.path.join(data_dir, "valid.txt"), os.path.join(data_dir, "test.txt")
+        self.valid_lines = read_lines(valid_path) if os.path.exists(valid_path) else []
+        self.test_lines = read_lines(test_path) if os.path.exists(test_path) else []
+
+        # optional: task test sets for exact-match accuracy, one per length
         self.test_sets = {}
         for path in glob.glob(os.path.join(data_dir, "test_len*.txt")):
             length = int(re.search(r"test_len(\d+)", path).group(1))
-            with open(path) as f:
-                self.test_sets[length] = [line.strip() for line in f if line.strip()]
+            self.test_sets[length] = read_lines(path)
         self.test_sets = dict(sorted(self.test_sets.items()))
 
-        self.vocab = [PAD, EOL] + sorted({tok for line in self.train_lines for tok in line.split()})
-        stoi = {tok: i for i, tok in enumerate(self.vocab)}
-        self.train_stream = torch.tensor(
-            [stoi[tok] for line in self.train_lines for tok in line.split() + [EOL]], dtype=torch.long
-        )
+        specials = [PAD, EOL, UNK]
+        words = sorted({w for line in self.train_lines for w in line.split()} - set(specials))
+        self.vocab = specials + words
+        self.stoi = {tok: i for i, tok in enumerate(self.vocab)}
+        self.train_tokens, self.train_answer_flags, self.train_line_starts = encode_lines(self.train_lines, self.stoi)
 
     def sample_sequences(self, batch_size, context_length, generator=None):
-        """batch_size random windows of context_length + 1 tokens from the training stream.
-        Returns (batch_size, context_length + 1): the +1 is the target of the last position."""
-        starts = torch.randint(0, len(self.train_stream) - context_length - 1, (batch_size,), generator=generator)
-        return torch.stack([self.train_stream[s:s + context_length + 1] for s in starts])
+        """
+        batch_size random windows of context_length + 1 tokens from the training stream.
+        Every window starts at the <eol> in front of a line, so it never begins in the middle
+        of an example (every answer in the window has its complete prompt in view).
+        Returns tokens and answer flags, both (batch_size, context_length + 1).
+        """
+        valid_starts = self.train_line_starts[self.train_line_starts + context_length + 1 <= len(self.train_tokens)]
+        starts = valid_starts[torch.randint(0, len(valid_starts), (batch_size,), generator=generator)]
+        window = starts[:, None] + torch.arange(context_length + 1)
+        return self.train_tokens[window], self.train_answer_flags[window]
 
     def __repr__(self):
-        return (f"Corpus('{self.name}': {len(self.train_lines)} training lines, "
-                f"{len(self.train_stream)} tokens, vocab size {len(self.vocab)}, "
-                f"test lengths {list(self.test_sets)})")
+        parts = [f"{len(self.train_lines)} training lines", f"{len(self.train_tokens)} tokens",
+                 f"vocab size {len(self.vocab)}"]
+        if self.test_sets:
+            parts.append(f"test lengths {list(self.test_sets)}")
+        if self.valid_lines:
+            parts.append(f"{len(self.valid_lines)} valid lines")
+        if self.test_lines:
+            parts.append(f"{len(self.test_lines)} test lines")
+        return f"Corpus('{self.name}': {', '.join(parts)})"
