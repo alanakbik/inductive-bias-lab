@@ -22,7 +22,11 @@ prefix (packed up to two per row), so it needs much smaller chunks than the caus
 
 Every eval_every steps the model is evaluated on whatever the corpus has:
   - exact-match accuracy on every task test set (test_len*.txt)
-  - perplexity on valid.txt
+  - train_loss and valid_loss: the loss (with the same loss_on as in training) on lines from
+    train.txt and on the held-out lines of valid.txt, computed in exactly the same way.
+    If train_loss goes towards zero while valid_loss stays high, the model MEMORISES the
+    training examples instead of learning the task.
+  - valid_ppl = exp(valid_loss), the usual number for language modelling (loss_on="all" only)
 
 Output in out_dir: log.tsv + loss.png (training loss), eval.tsv + eval.png (evaluation during
 training), model.pt, training_parameters.json
@@ -150,7 +154,11 @@ class Trainer:
                 for length, lines in self.corpus.test_sets.items():
                     metrics[f"acc_len{length}"] = model.evaluate_accuracy(lines[:eval_examples])
                 if self.corpus.valid_lines:
-                    metrics["valid_ppl"] = model.evaluate_perplexity(self.corpus.valid_lines, context_length=n)
+                    num_lines = len(self.corpus.valid_lines)  # the same number of training lines as valid lines
+                    metrics["train_loss"] = model.evaluate_loss(self.corpus.train_lines[:num_lines], n, loss_on)
+                    metrics["valid_loss"] = model.evaluate_loss(self.corpus.valid_lines, n, loss_on)
+                    if loss_on == "all":
+                        metrics["valid_ppl"] = math.exp(metrics["valid_loss"])
                 if metrics:
                     eval_history.append((step + 1, metrics))
                     save_eval(out_dir, eval_history)
@@ -176,21 +184,23 @@ def save_loss_plot(path, loss_history, title):
 
 def save_eval(out_dir, eval_history):
     """Write all evaluations so far to eval.tsv and plot them in eval.png
-    (accuracies in one panel, perplexities in another)."""
+    (accuracies, losses and perplexities in separate panels)."""
     names = list(eval_history[0][1])
     with open(os.path.join(out_dir, "eval.tsv"), "w") as f:
         f.write("step\t" + "\t".join(names) + "\n")
         for step, metrics in eval_history:
             f.write(f"{step}\t" + "\t".join(f"{metrics[k]:.4f}" for k in names) + "\n")
 
-    panels = [[k for k in names if k.startswith("acc")], [k for k in names if k.endswith("ppl")]]
+    panels = [[k for k in names if k.startswith("acc")], [k for k in names if k.endswith("loss")],
+              [k for k in names if k.endswith("ppl")]]
     panels = [p for p in panels if p]
+    ylabels = {"acc": "exact-match accuracy", "loss": "loss (per target token)", "ppl": "perplexity"}
     fig, axes = plt.subplots(1, len(panels), figsize=(6 * len(panels), 4), squeeze=False)
     for ax, panel in zip(axes[0], panels):
         for name in panel:
             ax.plot([s for s, _ in eval_history], [m[name] for _, m in eval_history], marker="o", label=name)
         ax.set_xlabel("optimizer step")
-        ax.set_ylabel("exact-match accuracy" if panel[0].startswith("acc") else "perplexity")
+        ax.set_ylabel(next(label for key, label in ylabels.items() if key in panel[0]))
         if panel[0].startswith("acc"):
             ax.set_ylim(-0.05, 1.05)
         else:

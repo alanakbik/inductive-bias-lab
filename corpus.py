@@ -33,6 +33,7 @@ If the folder does not exist and its name is a task in tasks.py, the data is gen
 import glob
 import os
 import re
+from array import array
 
 import torch
 
@@ -50,7 +51,8 @@ def encode_lines(lines, stoi):
         answer_flags  (L,) bool: True for tokens after the first "=" of their line (incl. the <eol>)
         line_starts   positions of the <eol> tokens that begin a line (training windows start here)
     """
-    tokens, answer_flags, line_starts = [stoi[EOL]], [False], []
+    # compact arrays instead of Python lists: 8 bytes per token instead of ~36 (matters for large files)
+    tokens, answer_flags, line_starts = array("q", [stoi[EOL]]), array("b", [0]), array("q")
     for line in lines:
         words = line.split()
         line_starts.append(len(tokens) - 1)  # the <eol> just before this line
@@ -62,7 +64,9 @@ def encode_lines(lines, stoi):
                 after_delimiter = True
         tokens.append(stoi[EOL])
         answer_flags.append(after_delimiter)  # the <eol> ends the answer
-    return torch.tensor(tokens), torch.tensor(answer_flags), torch.tensor(line_starts)
+    return (torch.frombuffer(tokens, dtype=torch.int64).clone(),
+            torch.frombuffer(answer_flags, dtype=torch.int8).bool(),
+            torch.frombuffer(line_starts, dtype=torch.int64).clone() if line_starts else torch.zeros(0, dtype=torch.long))
 
 
 def read_lines(path):

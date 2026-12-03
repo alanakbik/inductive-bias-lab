@@ -235,12 +235,12 @@ def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16
     """
     families: {model (e.g. attention type): {learning rate: [run_dir for every seed]}}.
     For every model, picks the learning rate with the best mean final `select_metric` over seeds
-    (higher is better for accuracies, lower for perplexities). Writes learning_rates.txt and
+    (higher is better for accuracies, lower for losses and perplexities). Writes learning_rates.txt and
     learning_rates.png (final select_metric vs. learning rate: mean + range over seeds).
     Returns {model: (best learning rate, its run_dirs)}.
     """
     os.makedirs(out_dir, exist_ok=True)
-    higher_is_better = not select_metric.endswith("ppl")
+    higher_is_better = not (select_metric.endswith("ppl") or select_metric.endswith("loss"))
     best = {}
     width = max(len(str(model)) for model in families) + 2
     lines = [f"learning rates: final {select_metric}, mean [min - max] over seeds ({title})",
@@ -273,7 +273,7 @@ def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16
     for model, seed_curves in curves.items():
         plot_mean_and_range(ax, seed_curves, str(model))
     ax.set_xscale("log")
-    if select_metric.endswith("ppl"):
+    if not higher_is_better:
         ax.set_yscale("log")
     else:
         ax.set_ylim(-0.05, 1.05)

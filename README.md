@@ -27,7 +27,7 @@ tasks learnable (see "Things worth knowing"). On WikiText, `LOSS_ON = "all"` is 
 
 | file | contains |
 |---|---|
-| `tasks.py` | task generators (`TASKS`) and `write_task_data`; data is written as plain text files |
+| `tasks.py` | task generators (`TASKS`) and `write_task_data`; writes `train.txt`, `valid.txt` and `test_len*.txt` as plain text files |
 | `corpus.py` | `Corpus`: training stream, answer flags, test sets, valid/test text and vocabulary |
 | `model.py` | `Transformer` (the Llama network) and `TransformerLM` (attention type, document masking, packing, loss, generation, evaluation, save/load) |
 | `trainer.py` | `Trainer`: the training loop (AdamW, warmup and cosine decay with PyTorch's `LinearLR` / `CosineAnnealingLR`, gradient accumulation, evaluation during training, logging) |
@@ -161,6 +161,12 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   targets. A single fixed learning rate can favour one of them by accident. `run_all.py` therefore sweeps `LRS`, and
   `best_lr/` compares best against best.
 - **The loss does not go to zero with `LOSS_ON = "all"`.** Watch the accuracy on the answers, not the absolute loss.
+- **Memorisation: training loss near zero, test accuracy at chance.** A run sees millions of examples. With a small
+  training set, every example is repeated many times, and a model can memorise the answers instead of learning the task.
+  `eval.png` therefore shows `train_loss` (on lines from `train.txt`) next to `valid_loss` (on new examples from
+  `valid.txt`), computed in exactly the same way. If `train_loss` drops towards zero while `valid_loss` stays high or
+  rises, the model memorises. This is why `tasks.py` writes 1,000,000 training lines per task: each example is then
+  seen only a few times.
 - **Packing.** With `LOSS_ON = "all"` and without document masking, the prefixes have lengths 1 … n and pack into
   exactly n//2 + 1 rows, with no padding for odd n. With answers-only targets or document masking, the prefixes
   are fewer and shorter, and the packing pairs a long prefix with a short one whenever both fit.
