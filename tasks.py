@@ -36,18 +36,29 @@ import string
 LETTERS = list(string.ascii_lowercase)  # 26 tokens: a ... z
 
 
-def associative_recall(rng, length):
+def associative_recall(rng, length, num_values=10):
     """`length` key-value pairs, then a query key; the answer is its value.
     "a 4 k 7 q 1 ? k =" -> "7"
     Attention can look the key up directly; a recurrent model has to store
-    every pair in its fixed-size state."""
+    every pair in its fixed-size state.
+    Values are the numbers 0 .. num_values-1 (each number is one token)."""
     keys = rng.sample(LETTERS, length)  # distinct keys (so length <= 26)
-    values = [str(rng.randint(0, 9)) for _ in keys]
+    values = [str(rng.randint(0, num_values - 1)) for _ in keys]
     query = rng.choice(keys)
     pairs = " ".join(f"{k} {v}" for k, v in zip(keys, values))
     prompt = f"{pairs} ? {query} ="
     answer = values[keys.index(query)]
     return prompt, answer
+
+
+def associative_recall_100(rng, length):
+    """Associative recall with 100 possible values instead of 10.
+    "a 47 k 3 q 91 ? k =" -> "3"
+    With only 10 values, many values occur several times in a line, so the shortcut
+    "answer with the most frequent value of the line" is often right (e.g. 24% with
+    16 pairs) and models can stay on that plateau for a long time. With 100 values the
+    shortcut is worth much less (11% with 16 pairs)."""
+    return associative_recall(rng, length, num_values=100)
 
 
 def copy_sequence(rng, length):
@@ -80,10 +91,11 @@ def modular_sum(rng, length, p=5):
 # Training lines use a length drawn uniformly from train_lengths.
 # One test file is written per test length (test_len8.txt, test_len16.txt, ...).
 TASKS = {
-    "recall": (associative_recall, range(1, 17), [4, 8, 16, 24]),
-    "copy":   (copy_sequence,      range(1, 21), [5, 10, 20, 30, 40]),
-    "parity": (parity,             range(1, 21), [5, 10, 20, 40, 80]),
-    "modsum": (modular_sum,        range(1, 21), [5, 10, 20, 40, 80]),
+    "recall":    (associative_recall,     range(1, 17), [4, 8, 16, 24]),
+    "recall100": (associative_recall_100, range(1, 17), [4, 8, 16, 24]),
+    "copy":      (copy_sequence,          range(1, 21), [5, 10, 20, 30, 40]),
+    "parity":    (parity,                 range(1, 21), [5, 10, 20, 40, 80]),
+    "modsum":    (modular_sum,            range(1, 21), [5, 10, 20, 40, 80]),
 }
 
 

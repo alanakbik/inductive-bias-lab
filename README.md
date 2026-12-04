@@ -167,6 +167,10 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   model stayed at the "pick any value from this line" level for 12,000 steps. With document masking it solved the
   task after about 3,000 steps. Large LMs face the same issue: Llama 3 masks attention between documents packed into
   one sequence.
+- **Shortcuts make plateaus comfortable.** On the plateau, recall models answer with the most frequent value of the
+  line instead of looking up the key. With 10 possible values (`recall`) that shortcut is right surprisingly often
+  (39% / 30% / 24% / 21% at 4 / 8 / 16 / 24 pairs), which is exactly where stuck models sit. `recall100` draws values
+  from 100 numbers, so the shortcut is worth much less (26% / 16% / 11% / 9%).
 - **Recall is learned through a plateau and a sudden jump.** Watch `eval.png`: accuracy sits at a guessing level for
   a while and then jumps. A learning rate of 1e-3 was too high for this, and 3e-4 works.
 - **When the jump happens varies a lot between seeds.** Before reading anything into "model A learns faster than
