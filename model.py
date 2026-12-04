@@ -73,9 +73,12 @@ def apply_rope(x, positions, theta=10000.0):
 
 
 class Attention(nn.Module):
-    def __init__(self, dim, n_heads):
+    def __init__(self, dim, n_heads, fused=False):
+        """fused=True computes the same attention with PyTorch's fused kernel (faster, less memory);
+        fused=False writes it out step by step, which is easier to read and to inspect."""
         super().__init__()
         assert dim % n_heads == 0
+        self.fused = fused
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
         self.q_proj = nn.Linear(dim, dim, bias=False)
@@ -92,12 +95,13 @@ class Attention(nn.Module):
         q = apply_rope(q, positions)
         k = apply_rope(k, positions)
 
-        scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)   # (B, n_heads, T, T)
-        scores = scores.masked_fill(~attn_mask[:, None, :, :], float("-inf"))
-        weights = scores.softmax(dim=-1)
-        out = weights @ v                                               # (B, n_heads, T, head_dim)
-        # (faster but identical alternative:
-        #  out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask[:, None]))
+        if self.fused:  # the same computation as below, in one fused kernel
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask[:, None, :, :])
+        else:
+            scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)   # (B, n_heads, T, T)
+            scores = scores.masked_fill(~attn_mask[:, None, :, :], float("-inf"))
+            weights = scores.softmax(dim=-1)
+            out = weights @ v                                               # (B, n_heads, T, head_dim)
 
         out = out.transpose(1, 2).reshape(B, T, D)
         return self.o_proj(out)
@@ -117,10 +121,10 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, dim, n_heads, mlp_hidden_dim):
+    def __init__(self, dim, n_heads, mlp_hidden_dim, fused_attention=False):
         super().__init__()
         self.input_layernorm = RMSNorm(dim)
-        self.self_attn = Attention(dim, n_heads)
+        self.self_attn = Attention(dim, n_heads, fused_attention)
         self.post_attention_layernorm = RMSNorm(dim)
         self.mlp = MLP(dim, mlp_hidden_dim)
 
@@ -137,11 +141,11 @@ def llama_mlp_hidden_dim(dim, multiple_of=32):
 
 
 class Transformer(nn.Module):
-    def __init__(self, vocab_size, dim, n_layers, n_heads):
+    def __init__(self, vocab_size, dim, n_layers, n_heads, fused_attention=False):
         super().__init__()
         self.embed_tokens = nn.Embedding(vocab_size, dim)
         self.layers = nn.ModuleList(
-            [Block(dim, n_heads, llama_mlp_hidden_dim(dim)) for _ in range(n_layers)]
+            [Block(dim, n_heads, llama_mlp_hidden_dim(dim), fused_attention) for _ in range(n_layers)]
         )
         self.norm = RMSNorm(dim)
         self.lm_head = nn.Linear(dim, vocab_size, bias=False)
@@ -264,11 +268,15 @@ def mask_as_text(mask, token_strings):
 # ---------------------------------------------------------------------------------------
 
 class TransformerLM(nn.Module):
-    def __init__(self, vocab, dim=128, n_layers=4, n_heads=4, attention="causal", attend_across_lines=True):
+    def __init__(self, vocab, dim=128, n_layers=4, n_heads=4, attention="causal", attend_across_lines=True,
+                 fused_attention=False):
         """
         vocab       list of tokens (id -> token), e.g. corpus.vocab
         dim, n_layers, n_heads
                     size of the Llama network
+        fused_attention
+                    speed only: True uses PyTorch's fused attention kernel, False the written-out
+                    attention in Attention.forward (same results up to rounding)
         attention   "causal" or "bidirectional": how the model looks at a sequence,
                     in training and in generation
         attend_across_lines
@@ -285,7 +293,8 @@ class TransformerLM(nn.Module):
         self.dim, self.n_layers, self.n_heads = dim, n_layers, n_heads
         self.attention = attention
         self.attend_across_lines = attend_across_lines
-        self.network = Transformer(len(self.vocab), dim, n_layers, n_heads)
+        self.fused_attention = fused_attention
+        self.network = Transformer(len(self.vocab), dim, n_layers, n_heads, fused_attention)
         # compute counter: token positions (incl. padding) processed by the network in forward(), summed
         # over all calls. Every row has the same length n, so this is proportional to the FLOPs (about
         # 6 * parameters * tokens for forward + backward, plus attention) and independent of the hardware.
@@ -293,7 +302,7 @@ class TransformerLM(nn.Module):
 
     @classmethod
     def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal",
-                           attend_across_lines=True):
+                           attend_across_lines=True, fused_attention=False):
         """Choose the width `dim` so that the parameter count is as close as possible to target_params."""
         best_dim, best_diff = None, float("inf")
         for dim in range(2 * n_heads, 4096 + 1, 2 * n_heads):  # head_dim must be even for RoPE
@@ -301,19 +310,23 @@ class TransformerLM(nn.Module):
                 n = sum(p.numel() for p in Transformer(len(vocab), dim, n_layers, n_heads).parameters())
             if abs(n - target_params) < best_diff:
                 best_dim, best_diff = dim, abs(n - target_params)
-        return cls(vocab, best_dim, n_layers, n_heads, attention, attend_across_lines)
+        return cls(vocab, best_dim, n_layers, n_heads, attention, attend_across_lines, fused_attention)
 
     def forward(self, sequences, target_mask=None):
         """
         sequences    (b, n+1) raw token windows (the trainer samples these, identically for all models)
         target_mask  (b, n) bool: which next-token predictions are trained on.
                      None = all of them (language modelling).
+        Both may be on the CPU: the model moves them to its own device.
         Returns the SUMMED cross-entropy over all targets, and the number of targets.
         """
+        device = self.network.embed_tokens.weight.device
         if target_mask is None:
             target_mask = torch.ones_like(sequences[:, 1:], dtype=torch.bool)
+        num_targets = int(target_mask.sum())  # counted before moving to the GPU: no waiting for the GPU
 
         if self.attention == "causal":
+            sequences, target_mask = sequences.to(device), target_mask.to(device)
             inputs, targets = sequences[:, :-1], sequences[:, 1:]                  # (b, n) each
             b, n = inputs.shape
             attn_mask = torch.tril(torch.ones(n, n, dtype=torch.bool, device=sequences.device))
@@ -325,22 +338,24 @@ class TransformerLM(nn.Module):
                 positions = positions - start                                      # ... positions per line
             logits = self.network(inputs, attn_mask, positions)                    # (b, n, V)
             self.forward_tokens += inputs.numel()
-            loss_sum = F.cross_entropy(logits[target_mask], targets[target_mask], reduction="sum")
-            return loss_sum, int(target_mask.sum())
+            targets = targets.masked_fill(~target_mask, -100)                      # -100 = not a target
+            loss_sum = F.cross_entropy(logits.flatten(0, 1), targets.flatten(), ignore_index=-100, reduction="sum")
+            return loss_sum, num_targets
 
-        else:  # bidirectional
+        else:  # bidirectional: the rows are planned and built on the CPU, then moved to the device
+            sequences, target_mask = sequences.cpu(), target_mask.cpu()
             if self.attend_across_lines:
                 prefix_start = torch.zeros_like(target_mask, dtype=torch.long)     # prefixes start at x0
             else:
                 prefix_start = line_starts(sequences[:, :-1], self.eol_id)         # ... or at their line start
-            tokens, segment_ids, positions, pred_row, pred_col, pred_target = \
-                pack_bidirectional(sequences, target_mask, prefix_start, self.pad_id)   # one prefix per target
+            packed = pack_bidirectional(sequences, target_mask, prefix_start, self.pad_id)   # one prefix per target
+            tokens, segment_ids, positions, pred_row, pred_col, pred_target = (t.to(device) for t in packed)
             attn_mask = segment_ids[:, :, None] == segment_ids[:, None, :]         # attend within own prefix
             logits = self.network(tokens, attn_mask, positions)                    # (rows, n, V)
             self.forward_tokens += tokens.numel()
             pred_logits = logits[pred_row, pred_col]                               # (num_targets, V)
             loss_sum = F.cross_entropy(pred_logits, pred_target, reduction="sum")
-            return loss_sum, len(pred_target)
+            return loss_sum, num_targets
 
     @torch.no_grad()
     def generate(self, prompts, num_new_tokens):
@@ -509,7 +524,8 @@ class TransformerLM(nn.Module):
     def save(self, path):
         """Save weights together with everything needed to rebuild the model."""
         hyperparameters = dict(vocab=self.vocab, dim=self.dim, n_layers=self.n_layers, n_heads=self.n_heads,
-                               attention=self.attention, attend_across_lines=self.attend_across_lines)
+                               attention=self.attention, attend_across_lines=self.attend_across_lines,
+                               fused_attention=self.fused_attention)
         torch.save({"hyperparameters": hyperparameters, "state_dict": self.state_dict()}, path)
 
     @classmethod
