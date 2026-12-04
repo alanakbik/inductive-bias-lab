@@ -92,6 +92,21 @@ python run_all.py                                    # without SHARD: skips fini
 - `CHUNK_SIZE` only affects memory, not the results. On large GPUs, the whole batch fits into one forward pass;
   lower it for the bidirectional model if memory runs out.
 
+## Faster training (optional)
+
+By default, everything is written for readability: plain PyTorch in float32 and attention written out step by step.
+For long sweeps on GPUs, three settings in `experiment.py` / `run_all.py` make training faster **without changing what
+is computed**:
+
+| setting | what it does |
+|---|---|
+| `FUSED_ATTENTION = True` | PyTorch's fused attention kernel instead of the written-out attention (same results, checked in `check_packing.py`) |
+| `COMPILE = True` | `torch.compile` of the network (the first steps are slow while it compiles) |
+| `DTYPE = "bfloat16"` | mixed precision on the GPU (slightly different rounding than float32) |
+
+For tiny models, the GPU mostly waits for Python. That is why these options, and fewer runs per GPU, matter more than
+the model size. The training loop also avoids reading values from the GPU in every step.
+
 ## How the pieces fit together
 
 ```python

@@ -15,6 +15,13 @@ What every model gets, per optimizer step:
   - the same targets (same loss_on)
   - the same loss normalisation: summed loss / number of targets in the whole mini-batch
 
+Speed options (off by default; they change nothing about WHAT is computed, only how fast):
+  compile=True         torch.compile the network (the first steps are slow while it compiles)
+  dtype="bfloat16"     mixed precision on the GPU (slightly different rounding than float32)
+  fused attention      a model setting: TransformerLM(..., fused_attention=True)
+The batches stay on the CPU and the training loss is only read from the GPU when it is logged,
+so the CPU does not have to wait for the GPU in every step.
+
 mini_batch_chunk_size splits the mini-batch into chunks of windows that are processed one after
 the other, with the gradients added up (gradient accumulation). It only controls memory: the
 gradient is the same for every chunk size. The bidirectional LM turns every target into its own
@@ -70,8 +77,11 @@ class Trainer:
         eval_examples=200,          # test lines per task test set used during training
         seed=0,                     # data order; the same seed gives every model the same windows
         device="cuda" if torch.cuda.is_available() else "cpu",
+        compile=False,              # speed only: compile the network with torch.compile (slow first steps)
+        dtype="float32",            # "bfloat16" = mixed precision (faster on GPUs, slightly different rounding)
     ):
         assert loss_on in ("all", "answers"), loss_on
+        assert dtype in ("float32", "bfloat16"), dtype
         assert warmup_steps >= 1, "warmup_steps must be at least 1"
         training_parameters = {k: v for k, v in locals().items() if k != "self"}
         os.makedirs(out_dir, exist_ok=True)
@@ -80,6 +90,8 @@ class Trainer:
 
         model = self.model.to(device)
         model.train()
+        if compile:
+            model.network.compile()  # compiles the network in place; parameters and saved files stay the same
         n = context_length
         data_rng = torch.Generator().manual_seed(seed)
 
@@ -108,7 +120,7 @@ class Trainer:
         log_file = open(os.path.join(out_dir, "log.tsv"), "w")
         log_file.write("step\ttargets_seen\tforward_tokens\tloss\tlr\tseconds\n")
         loss_history, eval_history = [], []   # (step, loss) and (step, forward_tokens, {metric: value})
-        running_loss, running_steps, targets_seen = 0.0, 0, 0
+        running_loss, running_steps, targets_seen = torch.zeros((), device=device), 0, 0
         forward_tokens = 0                    # training compute so far (see TransformerLM.forward_tokens)
         t0 = time.time()
 
@@ -116,25 +128,25 @@ class Trainer:
         for step in range(steps):
             current_lr = scheduler.get_last_lr()[0]  # the learning rate used in this step
 
-            # the same windows and targets for every model
+            # the same windows and targets for every model (on the CPU; the model moves them to its device)
             seqs, answer_flags = self.corpus.sample_sequences(batch_size, n, data_rng)  # (B, n+1) each
             if loss_on == "all":
                 target_mask = torch.ones(batch_size, n, dtype=torch.bool)           # predict every token
             else:
                 target_mask = answer_flags[:, 1:]                                   # predict only answers
-            seqs, target_mask = seqs.to(device), target_mask.to(device)
             num_targets = int(target_mask.sum())
             optimizer.zero_grad()
 
-            step_loss = 0.0
-            tokens_before = model.forward_tokens
+            step_loss = torch.zeros((), device=device)   # stays on the GPU: reading it every step would make
+            tokens_before = model.forward_tokens         # the CPU wait for the GPU (read at logging time)
             for chunk, chunk_mask in zip(seqs.split(mini_batch_chunk_size), target_mask.split(mini_batch_chunk_size)):
                 if not chunk_mask.any():
                     continue                                    # nothing to learn in this chunk
-                loss_sum, _ = model(chunk, chunk_mask)          # the model decides how to process a window
+                with torch.autocast(device_type=device.split(":")[0], dtype=torch.bfloat16, enabled=dtype == "bfloat16"):
+                    loss_sum, _ = model(chunk, chunk_mask)      # the model decides how to process a window
                 loss = loss_sum / num_targets                   # normalise by the WHOLE mini-batch
                 loss.backward()                                 # gradients add up across chunks
-                step_loss += loss.item()
+                step_loss += loss.detach()
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
@@ -146,8 +158,8 @@ class Trainer:
             running_steps += 1
             targets_seen += num_targets
             if (step + 1) % log_every == 0 or step + 1 == steps:
-                avg_loss = running_loss / running_steps
-                running_loss, running_steps = 0.0, 0
+                avg_loss = running_loss.item() / running_steps
+                running_loss, running_steps = torch.zeros((), device=device), 0
                 seconds = time.time() - t0
                 log_file.write(f"{step + 1}\t{targets_seen}\t{forward_tokens}\t{avg_loss:.5f}\t{current_lr:.6f}\t{seconds:.1f}\n")
                 log_file.flush()

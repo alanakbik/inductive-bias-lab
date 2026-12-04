@@ -58,6 +58,11 @@ CHUNK_SIZE = {"causal": 32, "bidirectional": 32}  # windows per forward pass: me
 STEPS = 20000
 EVAL_EVERY = 250                                   # finer resolution for "how fast is the threshold reached"
 
+# speed only (same computation; recommended for long sweeps on GPUs)
+FUSED_ATTENTION = False                            # PyTorch's fused attention kernel
+COMPILE = False                                    # torch.compile the network
+DTYPE = "float32"                                  # "bfloat16" = mixed precision on the GPU
+
 SHARD = int(os.environ["SHARD"]) if "SHARD" in os.environ else None
 
 
@@ -90,7 +95,8 @@ for corpus_name, attention, lr, seed in my_runs:
 
     torch.manual_seed(seed)  # same seed -> causal and bidirectional start from the same weights
     model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS, n_heads=N_HEADS,
-                                             attention=attention, attend_across_lines=ATTEND_ACROSS_LINES)
+                                             attention=attention, attend_across_lines=ATTEND_ACROSS_LINES,
+                                             fused_attention=FUSED_ATTENTION)
     Trainer(model, corpus).train(
         out_dir,
         loss_on=LOSS_ON,
@@ -101,6 +107,8 @@ for corpus_name, attention, lr, seed in my_runs:
         lr=lr,
         eval_every=EVAL_EVERY,
         seed=seed,           # same seed -> same windows in the same order
+        compile=COMPILE,
+        dtype=DTYPE,
     )
     with open(os.path.join(out_dir, "final_results.tsv"), "w") as f:
         f.write("metric\tvalue\n")

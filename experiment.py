@@ -41,6 +41,11 @@ EVAL_EVERY = 1000                     # evaluate during training (accuracy on te
 
 OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_lr{LR:g}_seed{SEED}"
 
+# speed only (same computation; for long runs on a GPU)
+FUSED_ATTENTION = False               # PyTorch's fused attention kernel instead of the written-out version
+COMPILE = False                       # torch.compile the network
+DTYPE = "float32"                     # "bfloat16" = mixed precision on the GPU
+
 SHOW_BATCH = False                    # print how one short window is processed, then stop
 
 # ------------------------------------------------------------------ data
@@ -50,10 +55,11 @@ corpus = Corpus(f"data/{CORPUS}")
 torch.manual_seed(SEED)               # same seed -> every model of the same size starts from the same weights
 if TARGET_PARAMS is None:
     model = TransformerLM(corpus.vocab, dim=DIM, n_layers=N_LAYERS, n_heads=N_HEADS, attention=ATTENTION,
-                          attend_across_lines=ATTEND_ACROSS_LINES)
+                          attend_across_lines=ATTEND_ACROSS_LINES, fused_attention=FUSED_ATTENTION)
 else:
     model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS, n_heads=N_HEADS,
-                                             attention=ATTENTION, attend_across_lines=ATTEND_ACROSS_LINES)
+                                             attention=ATTENTION, attend_across_lines=ATTEND_ACROSS_LINES,
+                                             fused_attention=FUSED_ATTENTION)
 
 if SHOW_BATCH:
     while True:  # a short window; for prefix completion one that contains at least one answer
@@ -78,6 +84,8 @@ trainer.train(
     weight_decay=WEIGHT_DECAY,
     eval_every=EVAL_EVERY,
     seed=SEED,
+    compile=COMPILE,
+    dtype=DTYPE,
 )
 
 # ------------------------------------------------------------------ final evaluation

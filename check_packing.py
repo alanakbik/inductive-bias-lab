@@ -13,6 +13,9 @@ Sanity checks for the bidirectional packing and the gradient accumulation.
 3. Splitting a mini-batch into chunks (mini_batch_chunk_size in the trainer) must not change
    the gradient, for either attention type, with and without document masking.
 
+4. fused_attention=True (PyTorch's fused kernel) must give the same loss and gradients as the
+   written-out attention.
+
     python check_packing.py
 """
 
@@ -98,4 +101,21 @@ for attention in ["causal", "bidirectional"]:
                   f"one chunk {loss_full:.10f} | one window per chunk {loss_chunked:.10f} | grad diff {d:.1e}")
             assert abs(loss_full - loss_chunked) < 1e-6 and d < 1e-6
 
-print("OK: packing reproduces the causal LM, LM packing is optimal, and the chunk size does not change the gradient")
+# ------------------------------------------------------------------ 4. fused attention
+for attention in ["causal", "bidirectional"]:
+    for across in [True, False]:
+        target_mask = target_masks["random targets (like prefix completion)"]
+        written_out = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
+                                    attend_across_lines=across).double()
+        fused = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
+                              attend_across_lines=across, fused_attention=True).double()
+        fused.load_state_dict(written_out.state_dict())  # identical weights
+        loss_a, grads_a = gradients(written_out, seqs, target_mask, chunk_size=B)
+        loss_b, grads_b = gradients(fused, seqs, target_mask, chunk_size=B)
+        d = max_diff(grads_a, grads_b)
+        print(f"4. {attention:13s} {'across lines' if across else 'doc. masking'}: written-out {loss_a:.10f} | "
+              f"fused {loss_b:.10f} | grad diff {d:.1e}")
+        assert abs(loss_a - loss_b) < 1e-6 and d < 1e-6
+
+print("OK: packing reproduces the causal LM, LM packing is optimal, the chunk size does not change the gradient, "
+      "and fused attention computes the same as the written-out attention")
