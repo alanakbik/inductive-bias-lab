@@ -171,6 +171,10 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   line instead of looking up the key. With 10 possible values (`recall`) that shortcut is right surprisingly often
   (39% / 30% / 24% / 21% at 4 / 8 / 16 / 24 pairs), which is exactly where stuck models sit. `recall100` draws values
   from 100 numbers, so the shortcut is worth much less (26% / 16% / 11% / 9%).
+- **The order within a pair matters for causal models.** In `recall` (`a 4 k 7 ? k =`) a causal model cannot store
+  a value in its key token, because the value comes later; it has to build the two-step induction circuit. `recall_vk`
+  puts each value before its key (`4 a 7 k ? k =`), so the key token can store the value and the query only has to find
+  the identical key. With the same seed, `recall_vk` contains exactly the same examples as `recall`, only reordered.
 - **Recall is learned through a plateau and a sudden jump.** Watch `eval.png`: accuracy sits at a guessing level for
   a while and then jumps. A learning rate of 1e-3 was too high for this, and 3e-4 works.
 - **When the jump happens varies a lot between seeds.** Before reading anything into "model A learns faster than
