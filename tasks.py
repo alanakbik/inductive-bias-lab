@@ -61,6 +61,24 @@ def associative_recall_100(rng, length):
     return associative_recall(rng, length, num_values=100)
 
 
+def associative_recall_value_first(rng, length):
+    """Like associative_recall, but each value comes BEFORE its key.
+    "4 a 7 k 1 q ? k =" -> "7"
+    In the usual order ("a 4 k 7 ..."), a causal model cannot store the value in the key
+    token (the value comes later). It has to store "my key is k" in the value token and
+    then match the query against that composed feature: the induction-head circuit.
+    With the value first, the key token can store the value that precedes it, and the
+    query only has to find the identical key token -- the simple route that the
+    bidirectional model can take in either order."""
+    keys = rng.sample(LETTERS, length)  # distinct keys (so length <= 26)
+    values = [str(rng.randint(0, 9)) for _ in keys]
+    query = rng.choice(keys)
+    pairs = " ".join(f"{v} {k}" for k, v in zip(keys, values))
+    prompt = f"{pairs} ? {query} ="
+    answer = values[keys.index(query)]
+    return prompt, answer
+
+
 def copy_sequence(rng, length):
     """Repeat a random string of `length` letters.
     "c a t =" -> "c a t"
@@ -91,11 +109,12 @@ def modular_sum(rng, length, p=5):
 # Training lines use a length drawn uniformly from train_lengths.
 # One test file is written per test length (test_len8.txt, test_len16.txt, ...).
 TASKS = {
-    "recall":    (associative_recall,     range(1, 17), [4, 8, 16, 24]),
-    "recall100": (associative_recall_100, range(1, 17), [4, 8, 16, 24]),
-    "copy":      (copy_sequence,          range(1, 21), [5, 10, 20, 30, 40]),
-    "parity":    (parity,                 range(1, 21), [5, 10, 20, 40, 80]),
-    "modsum":    (modular_sum,            range(1, 21), [5, 10, 20, 40, 80]),
+    "recall":    (associative_recall,             range(1, 17), [4, 8, 16, 24]),
+    "recall100": (associative_recall_100,         range(1, 17), [4, 8, 16, 24]),
+    "recall_vk": (associative_recall_value_first, range(1, 17), [4, 8, 16, 24]),
+    "copy":      (copy_sequence,                  range(1, 21), [5, 10, 20, 30, 40]),
+    "parity":    (parity,                         range(1, 21), [5, 10, 20, 40, 80]),
+    "modsum":    (modular_sum,                    range(1, 21), [5, 10, 20, 40, 80]),
 }
 
 
