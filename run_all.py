@@ -46,6 +46,7 @@ NUM_SHARDS = 8                                     # number of parallel processe
 
 # model hyperparameters (identical for all runs)
 ATTEND_ACROSS_LINES = False                        # False = document masking (attention only within a line)
+POSITION_ENCODING = "rope"                         # "rope" (Llama) or "alibi" (fixed distance penalty on scores)
 TARGET_PARAMS = 1_000_000
 N_LAYERS = 4
 N_HEADS = 4
@@ -66,8 +67,11 @@ DTYPE = "float32"                                  # "bfloat16" = mixed precisio
 SHARD = int(os.environ["SHARD"]) if "SHARD" in os.environ else None
 
 
+POSITIONS = "" if POSITION_ENCODING == "rope" else f"_{POSITION_ENCODING}"   # rope runs keep their old names
+
+
 def run_dir(corpus_name, attention, lr, seed):
-    return f"runs/{corpus_name}_{attention}_{LOSS_ON}_lr{lr:g}_seed{seed}"
+    return f"runs/{corpus_name}_{attention}{POSITIONS}_{LOSS_ON}_lr{lr:g}_seed{seed}"
 
 
 # ------------------------------------------------------------------ the list of all runs
@@ -96,7 +100,7 @@ for corpus_name, attention, lr, seed in my_runs:
     torch.manual_seed(seed)  # same seed -> causal and bidirectional start from the same weights
     model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS, n_heads=N_HEADS,
                                              attention=attention, attend_across_lines=ATTEND_ACROSS_LINES,
-                                             fused_attention=FUSED_ATTENTION)
+                                             fused_attention=FUSED_ATTENTION, position_encoding=POSITION_ENCODING)
     Trainer(model, corpus).train(
         out_dir,
         loss_on=LOSS_ON,
@@ -125,7 +129,7 @@ for corpus_name in CORPORA:
     families = {attention: {lr: [run_dir(corpus_name, attention, lr, seed) for seed in SEEDS] for lr in LRS}
                 for attention in ATTENTIONS}
     groups = {f"{attention}_lr{lr:g}": dirs for attention, by_lr in families.items() for lr, dirs in by_lr.items()}
-    out_dir = f"results/{corpus_name}_{LOSS_ON}"
+    out_dir = f"results/{corpus_name}{POSITIONS}_{LOSS_ON}"
     compare_runs([d for dirs in groups.values() for d in dirs], out_dir, title=corpus_name)        # every run
     compare_seeds(groups, out_dir, title=corpus_name, threshold=THRESHOLD)                        # every configuration
     best = compare_learning_rates(families, out_dir, title=corpus_name, select_metric=SELECT_METRIC,

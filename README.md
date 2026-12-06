@@ -12,13 +12,14 @@ different architectures learn. Currently there are two attention types for the s
 with the same target tokens. They take the same number of optimizer steps with the same loss
 normalisation, and models of the same size start from identical weights.
 
-## Three settings worth understanding
+## Four settings worth understanding
 
 | setting | where | options |
 |---|---|---|
 | `ATTENTION` | model | `"causal"` / `"bidirectional"` |
 | `LOSS_ON` | training | `"all"`: **language modelling**, where every token is a target.<br>`"answers"`: **prefix completion**, where only the tokens after `=` are targets and the prompt is input but never predicted |
 | `ATTEND_ACROSS_LINES` | model | `True`: tokens attend to all earlier lines in the window (plain LM over a token stream).<br>`False`: **document masking**, where tokens attend only within their own line and positions restart at every line |
+| `POSITION_ENCODING` | model | `"rope"`: rotary embeddings, as in Llama.<br>`"alibi"`: no embedding; every head subtracts a fixed `slope * distance` from its attention scores |
 
 On the synthetic tasks, `LOSS_ON = "answers"` and `ATTEND_ACROSS_LINES = False` are the settings that make the
 tasks learnable (see "Things worth knowing"). On WikiText, `LOSS_ON = "all"` is the only sensible choice.
@@ -119,7 +120,8 @@ accuracy = model.evaluate_accuracy(corpus.test_sets[16])
 perplexity = model.evaluate_perplexity(corpus.test_lines)        # for text corpora
 ```
 
-**Model hyperparameters** go into the model (`dim`, `n_layers`, `n_heads`, `attention`, `attend_across_lines`).
+**Model hyperparameters** go into the model (`dim`, `n_layers`, `n_heads`, `attention`, `attend_across_lines`,
+`position_encoding`).
 **Training hyperparameters** go into `Trainer.train` (`loss_on`, `context_length`, `batch_size`, `steps`, `lr`, ...).
 
 One optimizer step:
@@ -185,6 +187,18 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   hyperparameters: causal and bidirectional attention produce different gradient statistics, even on identical data and
   targets. A single fixed learning rate can favour one of them by accident. `run_all.py` therefore sweeps `LRS`, and
   `best_lr/` compares best against best.
+- **Position encodings and longer test lines.** The test sets go up to 24 pairs, longer than any training line, so
+  the model meets distances it never saw in training. With RoPE, the attention scores at those distances are
+  whatever the learned weights happen to produce, and attention can drift to far-away tokens. ALiBi
+  ([Press et al., 2022](https://arxiv.org/abs/2108.12409)) learns nothing about positions: head h subtracts
+  `slope_h * |i - j|` from its scores, with slopes 1/4, 1/16, 1/64, 1/256 for 4 heads, so a farther token is always
+  penalised more, also beyond the training lengths. Run folders with ALiBi get an `_alibi` suffix
+  (`runs/recall_bidirectional_alibi_answers_...`); RoPE runs keep their names.
+- **ALiBi is symmetric, which matters for bidirectional attention.** The penalty depends on |i - j| only, so it
+  doesn't say whether a token is to the left or to the right. A causal model gets the direction from its mask anyway
+  (it only sees tokens to the left). A bidirectional model with ALiBi has to work out direction itself, for example
+  from its distance to the `<eol>` at the start of the line. That's possible, but harder than with RoPE, which
+  encodes the sign of the distance.
 - **The loss does not go to zero with `LOSS_ON = "all"`.** Watch the accuracy on the answers, not the absolute loss.
 - **Memorisation: training loss near zero, test accuracy at chance.** A run sees millions of examples. With a small
   training set, every example is repeated many times, and a model can memorise the answers instead of learning the task.

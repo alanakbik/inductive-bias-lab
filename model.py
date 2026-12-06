@@ -7,11 +7,13 @@ The model, in two layers.
 
        tokens     (B, T)     integer token ids
        attn_mask  (B, T, T)  bool, attn_mask[b, i, j] = True  <=>  token i may attend to token j
-       positions  (B, T)     integer position of each token (used by RoPE)
+       positions  (B, T)     integer position of each token (used by RoPE or ALiBi)
        logits     (B, T, V)  next-token logits at every position
 
    The network knows nothing about "causal" or "bidirectional"; it just applies the
-   mask it is given. Module names follow Hugging Face's LlamaModel, so
+   mask it is given. Word order comes from the positions, in one of two ways:
+       position_encoding="rope"   rotate queries and keys by their position (Llama's default)
+       position_encoding="alibi"  subtract slope * distance from every attention score Module names follow Hugging Face's LlamaModel, so
    check_against_hf.py can verify that both compute the same function.
 
 2. TransformerLM: a language model built around the network. It owns the attention
@@ -72,19 +74,32 @@ def apply_rope(x, positions, theta=10000.0):
     return x * angles.cos() + rotated * angles.sin()
 
 
+def alibi_slopes(n_heads):
+    """ALiBi (Press et al., 2022): every head subtracts slope * |distance| from its attention scores,
+    with one slope per head, from steep to flat: 1/4, 1/16, 1/64, 1/256 for 4 heads. Steep heads
+    look only at their neighbours, flat heads look far. Nothing is learned, and a larger distance
+    is always penalised more -- also distances never seen in training."""
+    return torch.tensor([2 ** (-8 * (h + 1) / n_heads) for h in range(n_heads)])
+
+
 class Attention(nn.Module):
-    def __init__(self, dim, n_heads, fused=False):
+    def __init__(self, dim, n_heads, fused=False, position_encoding="rope"):
         """fused=True computes the same attention with PyTorch's fused kernel (faster, less memory);
-        fused=False writes it out step by step, which is easier to read and to inspect."""
+        fused=False writes it out step by step, which is easier to read and to inspect.
+        position_encoding: "rope" or "alibi" (see alibi_slopes)."""
         super().__init__()
         assert dim % n_heads == 0
+        assert position_encoding in ("rope", "alibi"), position_encoding
         self.fused = fused
+        self.position_encoding = position_encoding
         self.n_heads = n_heads
         self.head_dim = dim // n_heads
         self.q_proj = nn.Linear(dim, dim, bias=False)
         self.k_proj = nn.Linear(dim, dim, bias=False)
         self.v_proj = nn.Linear(dim, dim, bias=False)
         self.o_proj = nn.Linear(dim, dim, bias=False)
+        if position_encoding == "alibi":  # fixed, not learned, not saved in the state_dict
+            self.register_buffer("alibi_slopes", alibi_slopes(n_heads), persistent=False)
 
     def forward(self, x, attn_mask, positions):
         B, T, D = x.shape
@@ -92,13 +107,22 @@ class Attention(nn.Module):
         q = self.q_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         k = self.k_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
         v = self.v_proj(x).view(B, T, self.n_heads, self.head_dim).transpose(1, 2)
-        q = apply_rope(q, positions)
-        k = apply_rope(k, positions)
+        bias = 0.0
+        if self.position_encoding == "rope":
+            q = apply_rope(q, positions)
+            k = apply_rope(k, positions)
+        else:  # alibi: penalise distance in both directions (for causal attention, only j <= i is used)
+            distance = (positions[:, :, None] - positions[:, None, :]).abs()       # (B, T, T)
+            bias = -self.alibi_slopes[None, :, None, None] * distance[:, None]     # (B, n_heads, T, T)
 
         if self.fused:  # the same computation as below, in one fused kernel
-            out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask[:, None, :, :])
+            mask = attn_mask[:, None, :, :]
+            if self.position_encoding == "alibi":  # the fused kernel adds a float mask to the scores
+                mask = bias.masked_fill(~mask, float("-inf")).to(q.dtype)
+            out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         else:
             scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)   # (B, n_heads, T, T)
+            scores = scores + bias
             scores = scores.masked_fill(~attn_mask[:, None, :, :], float("-inf"))
             weights = scores.softmax(dim=-1)
             out = weights @ v                                               # (B, n_heads, T, head_dim)
@@ -121,10 +145,10 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, dim, n_heads, mlp_hidden_dim, fused_attention=False):
+    def __init__(self, dim, n_heads, mlp_hidden_dim, fused_attention=False, position_encoding="rope"):
         super().__init__()
         self.input_layernorm = RMSNorm(dim)
-        self.self_attn = Attention(dim, n_heads, fused_attention)
+        self.self_attn = Attention(dim, n_heads, fused_attention, position_encoding)
         self.post_attention_layernorm = RMSNorm(dim)
         self.mlp = MLP(dim, mlp_hidden_dim)
 
@@ -141,11 +165,12 @@ def llama_mlp_hidden_dim(dim, multiple_of=32):
 
 
 class Transformer(nn.Module):
-    def __init__(self, vocab_size, dim, n_layers, n_heads, fused_attention=False):
+    def __init__(self, vocab_size, dim, n_layers, n_heads, fused_attention=False, position_encoding="rope"):
         super().__init__()
         self.embed_tokens = nn.Embedding(vocab_size, dim)
         self.layers = nn.ModuleList(
-            [Block(dim, n_heads, llama_mlp_hidden_dim(dim), fused_attention) for _ in range(n_layers)]
+            [Block(dim, n_heads, llama_mlp_hidden_dim(dim), fused_attention, position_encoding)
+             for _ in range(n_layers)]
         )
         self.norm = RMSNorm(dim)
         self.lm_head = nn.Linear(dim, vocab_size, bias=False)
@@ -173,7 +198,7 @@ def line_starts(tokens, eol_id):
         tokens       <eol> a 4 ? a = 4 <eol> z 0 ? z = 0
         line_starts    0   0 0 0 0 0 0   7   7 7 7 7 7 7
     Used for document masking: tokens attend only within their own line, and positions
-    (for RoPE) count from the start of the line.
+    (for RoPE / ALiBi) count from the start of the line.
     """
     index = torch.arange(tokens.shape[1], device=tokens.device).expand_as(tokens)
     return torch.cummax(torch.where(tokens == eol_id, index, 0), dim=1).values
@@ -269,7 +294,7 @@ def mask_as_text(mask, token_strings):
 
 class TransformerLM(nn.Module):
     def __init__(self, vocab, dim=128, n_layers=4, n_heads=4, attention="causal", attend_across_lines=True,
-                 fused_attention=False):
+                 fused_attention=False, position_encoding="rope"):
         """
         vocab       list of tokens (id -> token), e.g. corpus.vocab
         dim, n_layers, n_heads
@@ -284,6 +309,10 @@ class TransformerLM(nn.Module):
                            (plain language modelling over a token stream)
                     False: document masking -- tokens only attend within their own line, and
                            positions restart at every line (lines = examples / documents)
+        position_encoding
+                    "rope":  rotary embeddings (Llama's default)
+                    "alibi": a fixed penalty on attention scores that grows with distance
+                    (both encode only relative distances; neither has learned position embeddings)
         """
         super().__init__()
         assert attention in ("causal", "bidirectional"), attention
@@ -294,7 +323,8 @@ class TransformerLM(nn.Module):
         self.attention = attention
         self.attend_across_lines = attend_across_lines
         self.fused_attention = fused_attention
-        self.network = Transformer(len(self.vocab), dim, n_layers, n_heads, fused_attention)
+        self.position_encoding = position_encoding
+        self.network = Transformer(len(self.vocab), dim, n_layers, n_heads, fused_attention, position_encoding)
         # compute counter: token positions (incl. padding) processed by the network in forward(), summed
         # over all calls. Every row has the same length n, so this is proportional to the FLOPs (about
         # 6 * parameters * tokens for forward + backward, plus attention) and independent of the hardware.
@@ -302,7 +332,7 @@ class TransformerLM(nn.Module):
 
     @classmethod
     def with_target_params(cls, vocab, target_params, n_layers=4, n_heads=4, attention="causal",
-                           attend_across_lines=True, fused_attention=False):
+                           attend_across_lines=True, fused_attention=False, position_encoding="rope"):
         """Choose the width `dim` so that the parameter count is as close as possible to target_params."""
         best_dim, best_diff = None, float("inf")
         for dim in range(2 * n_heads, 4096 + 1, 2 * n_heads):  # head_dim must be even for RoPE
@@ -310,7 +340,8 @@ class TransformerLM(nn.Module):
                 n = sum(p.numel() for p in Transformer(len(vocab), dim, n_layers, n_heads).parameters())
             if abs(n - target_params) < best_diff:
                 best_dim, best_diff = dim, abs(n - target_params)
-        return cls(vocab, best_dim, n_layers, n_heads, attention, attend_across_lines, fused_attention)
+        return cls(vocab, best_dim, n_layers, n_heads, attention, attend_across_lines, fused_attention,
+                   position_encoding)
 
     def forward(self, sequences, target_mask=None):
         """
@@ -525,7 +556,7 @@ class TransformerLM(nn.Module):
         """Save weights together with everything needed to rebuild the model."""
         hyperparameters = dict(vocab=self.vocab, dim=self.dim, n_layers=self.n_layers, n_heads=self.n_heads,
                                attention=self.attention, attend_across_lines=self.attend_across_lines,
-                               fused_attention=self.fused_attention)
+                               fused_attention=self.fused_attention, position_encoding=self.position_encoding)
         torch.save({"hyperparameters": hyperparameters, "state_dict": self.state_dict()}, path)
 
     @classmethod
@@ -536,7 +567,8 @@ class TransformerLM(nn.Module):
         return model.to(device)
 
     def extra_repr(self):
-        return (f"attention={self.attention}, attend_across_lines={self.attend_across_lines}, "
+        return (f"attention={self.attention}, position_encoding={self.position_encoding}, "
+                f"attend_across_lines={self.attend_across_lines}, "
                 f"dim={self.dim}, n_layers={self.n_layers}, "
                 f"n_heads={self.n_heads}, vocab_size={len(self.vocab)}, "
                 f"parameters={self.num_parameters():,}")
