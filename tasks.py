@@ -79,6 +79,26 @@ def associative_recall_value_first(rng, length):
     return prompt, answer
 
 
+def associative_recall_filler(rng, length, max_filler=4):
+    """Like associative_recall, but 1 to max_filler random letters follow the query key.
+    "a 4 k 7 q 1 ? k x b =" -> "7"        (the query is the letter right after "?")
+    In plain recall the query key is always the LAST letter of the prompt, so a bidirectional
+    model can find it by position alone ("the letter farthest to my right"), a rule that breaks
+    on lines longer than in training. Here the last letter is filler, so the query has to be
+    found by content: first mark the letter right after "?" (a step at distance 1), then look
+    for the marked letter. Causal models need the extra step too ("=" no longer has the query
+    directly to its left), so both models need at least one layer more than for plain recall.
+    Filler letters are never the query key itself."""
+    keys = rng.sample(LETTERS, length)  # distinct keys (so length <= 26)
+    values = [str(rng.randint(0, 9)) for _ in keys]
+    query = rng.choice(keys)
+    filler = [rng.choice([l for l in LETTERS if l != query]) for _ in range(rng.randint(1, max_filler))]
+    pairs = " ".join(f"{k} {v}" for k, v in zip(keys, values))
+    prompt = f"{pairs} ? {query} {' '.join(filler)} ="
+    answer = values[keys.index(query)]
+    return prompt, answer
+
+
 def copy_sequence(rng, length):
     """Repeat a random string of `length` letters.
     "c a t =" -> "c a t"
@@ -112,6 +132,7 @@ TASKS = {
     "recall":    (associative_recall,             range(1, 17), [4, 8, 16, 24]),
     "recall100": (associative_recall_100,         range(1, 17), [4, 8, 16, 24]),
     "recall_vk": (associative_recall_value_first, range(1, 17), [4, 8, 16, 24]),
+    "recall_filler": (associative_recall_filler,  range(1, 17), [4, 8, 16, 24]),
     "copy":      (copy_sequence,                  range(1, 21), [5, 10, 20, 30, 40]),
     "parity":    (parity,                         range(1, 21), [5, 10, 20, 40, 80]),
     "modsum":    (modular_sum,                    range(1, 21), [5, 10, 20, 40, 80]),
