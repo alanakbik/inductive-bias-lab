@@ -177,6 +177,13 @@ packed into rows (tokens, segments, positions, prediction columns). You can also
   a value in its key token, because the value comes later; it has to build the two-step induction circuit. `recall_vk`
   puts each value before its key (`4 a 7 k ? k =`), so the key token can store the value and the query only has to find
   the identical key. With the same seed, `recall_vk` contains exactly the same examples as `recall`, only reordered.
+- **Bidirectional models can find the question by position, and `recall_filler` takes that away.** In `recall`, the
+  query key is always the last letter of the prompt. A small bidirectional model can exploit this: every value token
+  pulls in "the letter farthest to my right" in the first layer and checks locally whether it is the one asked for.
+  That needs no induction circuit, which is why it learns fast, but "farthest to my right" is a rule about distance,
+  and it breaks on lines longer than in training (the 24-pair test). `recall_filler` adds 1 to 4 random letters after
+  the query (`a 4 k 7 ? k x b =`), so the last letter is never the query. Both models now have to find the query by
+  content (the letter right after `?`), which takes one layer more: compare `N_LAYERS = 2` with `N_LAYERS = 4`.
 - **Recall is learned through a plateau and a sudden jump.** Watch `eval.png`: accuracy sits at a guessing level for
   a while and then jumps. A learning rate of 1e-3 was too high for this, and 3e-4 works.
 - **When the jump happens varies a lot between seeds.** Before reading anything into "model A learns faster than
