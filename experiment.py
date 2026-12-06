@@ -22,6 +22,7 @@ SEED = 0                              # model initialisation and data order
 
 # model hyperparameters
 ATTEND_ACROSS_LINES = False           # False = document masking: attention only within a line (= example)
+POSITION_ENCODING = "rope"            # "rope" (Llama) or "alibi" (fixed distance penalty on attention scores)
 DIM = 128
 N_LAYERS = 4
 N_HEADS = 4
@@ -39,7 +40,8 @@ MIN_LR_RATIO = 0.1
 WEIGHT_DECAY = 0.1
 EVAL_EVERY = 1000                     # evaluate during training (accuracy on test sets, valid perplexity)
 
-OUT_DIR = f"runs/{CORPUS}_{ATTENTION}_{LOSS_ON}_lr{LR:g}_seed{SEED}"
+POSITIONS = "" if POSITION_ENCODING == "rope" else f"_{POSITION_ENCODING}"   # rope runs keep their old names
+OUT_DIR = f"runs/{CORPUS}_{ATTENTION}{POSITIONS}_{LOSS_ON}_lr{LR:g}_seed{SEED}"
 
 # speed only (same computation; for long runs on a GPU)
 FUSED_ATTENTION = False               # PyTorch's fused attention kernel instead of the written-out version
@@ -55,11 +57,12 @@ corpus = Corpus(f"data/{CORPUS}")
 torch.manual_seed(SEED)               # same seed -> every model of the same size starts from the same weights
 if TARGET_PARAMS is None:
     model = TransformerLM(corpus.vocab, dim=DIM, n_layers=N_LAYERS, n_heads=N_HEADS, attention=ATTENTION,
-                          attend_across_lines=ATTEND_ACROSS_LINES, fused_attention=FUSED_ATTENTION)
+                          attend_across_lines=ATTEND_ACROSS_LINES, fused_attention=FUSED_ATTENTION,
+                          position_encoding=POSITION_ENCODING)
 else:
     model = TransformerLM.with_target_params(corpus.vocab, TARGET_PARAMS, n_layers=N_LAYERS, n_heads=N_HEADS,
                                              attention=ATTENTION, attend_across_lines=ATTEND_ACROSS_LINES,
-                                             fused_attention=FUSED_ATTENTION)
+                                             fused_attention=FUSED_ATTENTION, position_encoding=POSITION_ENCODING)
 
 if SHOW_BATCH:
     while True:  # a short window; for prefix completion one that contains at least one answer

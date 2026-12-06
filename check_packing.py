@@ -16,6 +16,8 @@ Sanity checks for the bidirectional packing and the gradient accumulation.
 4. fused_attention=True (PyTorch's fused kernel) must give the same loss and gradients as the
    written-out attention.
 
+Checks 1, 3 and 4 run for both position encodings (RoPE and ALiBi).
+
     python check_packing.py
 """
 
@@ -56,28 +58,29 @@ def max_diff(grads_a, grads_b):
 
 
 # ------------------------------------------------------------------ 1. packing
-for across in [True, False]:
-    for name, target_mask in target_masks.items():
-        causal = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention="causal",
-                               attend_across_lines=across).double()
-        loss_causal, grads_causal = gradients(causal, seqs, target_mask, chunk_size=B)
+for pe in ["rope", "alibi"]:
+    for across in [True, False]:
+        for name, target_mask in target_masks.items():
+            causal = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention="causal",
+                                   attend_across_lines=across, position_encoding=pe).double()
+            loss_causal, grads_causal = gradients(causal, seqs, target_mask, chunk_size=B)
 
-        # packed prefixes through the same network, but with a causal mask inside each prefix
-        prefix_start = torch.zeros(B, n, dtype=torch.long) if across else line_starts(seqs[:, :-1], causal.eol_id)
-        tokens, segment_ids, positions, pred_row, pred_col, pred_target = \
-            pack_bidirectional(seqs, target_mask, prefix_start, causal.pad_id)
-        same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
-        causal_within = torch.tril(torch.ones(n, n, dtype=torch.bool))
-        causal.zero_grad()
-        logits = causal.network(tokens, same_segment & causal_within, positions)
-        loss_packed = F.cross_entropy(logits[pred_row, pred_col], pred_target, reduction="sum") / int(target_mask.sum())
-        loss_packed.backward()
-        grads_packed = [p.grad.clone() for p in causal.parameters()]
+            # packed prefixes through the same network, but with a causal mask inside each prefix
+            prefix_start = torch.zeros(B, n, dtype=torch.long) if across else line_starts(seqs[:, :-1], causal.eol_id)
+            tokens, segment_ids, positions, pred_row, pred_col, pred_target = \
+                pack_bidirectional(seqs, target_mask, prefix_start, causal.pad_id)
+            same_segment = segment_ids[:, :, None] == segment_ids[:, None, :]
+            causal_within = torch.tril(torch.ones(n, n, dtype=torch.bool))
+            causal.zero_grad()
+            logits = causal.network(tokens, same_segment & causal_within, positions)
+            loss_packed = F.cross_entropy(logits[pred_row, pred_col], pred_target, reduction="sum") / int(target_mask.sum())
+            loss_packed.backward()
+            grads_packed = [p.grad.clone() for p in causal.parameters()]
 
-        d = max_diff(grads_causal, grads_packed)
-        print(f"1. {'across lines' if across else 'doc. masking'} | {name}: {int(target_mask.sum())} targets in "
-              f"{len(tokens)} rows | causal {loss_causal:.10f} | packed {loss_packed.item():.10f} | grad diff {d:.1e}")
-        assert abs(loss_causal - loss_packed.item()) < 1e-6 and d < 1e-6  # norms and RoPE compute in float32
+            d = max_diff(grads_causal, grads_packed)
+            print(f"1. {pe:5s} {'across lines' if across else 'doc. masking'} | {name}: {int(target_mask.sum())} targets in "
+                  f"{len(tokens)} rows | causal {loss_causal:.10f} | packed {loss_packed.item():.10f} | grad diff {d:.1e}")
+            assert abs(loss_causal - loss_packed.item()) < 1e-6 and d < 1e-6  # norms and RoPE compute in float32
 
 # ------------------------------------------------------------------ 2. number of rows for language modelling
 for length in [8, 9, 127, 128]:
@@ -89,33 +92,35 @@ for length in [8, 9, 127, 128]:
     assert len(tokens) == length // 2 + 1 and (padding == 0) == (length % 2 == 1)
 
 # ------------------------------------------------------------------ 3. chunking
-for attention in ["causal", "bidirectional"]:
-    for across in [True, False]:
-        for name, target_mask in target_masks.items():
-            model = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
-                                  attend_across_lines=across).double()
-            loss_full, grads_full = gradients(model, seqs, target_mask, chunk_size=B)
-            loss_chunked, grads_chunked = gradients(model, seqs, target_mask, chunk_size=1)
-            d = max_diff(grads_full, grads_chunked)
-            print(f"3. {attention:13s} {'across lines' if across else 'doc. masking'} | {name}: "
-                  f"one chunk {loss_full:.10f} | one window per chunk {loss_chunked:.10f} | grad diff {d:.1e}")
-            assert abs(loss_full - loss_chunked) < 1e-6 and d < 1e-6
+for pe in ["rope", "alibi"]:
+    for attention in ["causal", "bidirectional"]:
+        for across in [True, False]:
+            for name, target_mask in target_masks.items():
+                model = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
+                                      attend_across_lines=across, position_encoding=pe).double()
+                loss_full, grads_full = gradients(model, seqs, target_mask, chunk_size=B)
+                loss_chunked, grads_chunked = gradients(model, seqs, target_mask, chunk_size=1)
+                d = max_diff(grads_full, grads_chunked)
+                print(f"3. {pe:5s} {attention:13s} {'across lines' if across else 'doc. masking'} | {name}: "
+                      f"one chunk {loss_full:.10f} | one window per chunk {loss_chunked:.10f} | grad diff {d:.1e}")
+                assert abs(loss_full - loss_chunked) < 1e-6 and d < 1e-6
 
 # ------------------------------------------------------------------ 4. fused attention
-for attention in ["causal", "bidirectional"]:
-    for across in [True, False]:
-        target_mask = target_masks["random targets (like prefix completion)"]
-        written_out = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
-                                    attend_across_lines=across).double()
-        fused = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
-                              attend_across_lines=across, fused_attention=True).double()
-        fused.load_state_dict(written_out.state_dict())  # identical weights
-        loss_a, grads_a = gradients(written_out, seqs, target_mask, chunk_size=B)
-        loss_b, grads_b = gradients(fused, seqs, target_mask, chunk_size=B)
-        d = max_diff(grads_a, grads_b)
-        print(f"4. {attention:13s} {'across lines' if across else 'doc. masking'}: written-out {loss_a:.10f} | "
-              f"fused {loss_b:.10f} | grad diff {d:.1e}")
-        assert abs(loss_a - loss_b) < 1e-6 and d < 1e-6
+for pe in ["rope", "alibi"]:
+    for attention in ["causal", "bidirectional"]:
+        for across in [True, False]:
+            target_mask = target_masks["random targets (like prefix completion)"]
+            written_out = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
+                                        attend_across_lines=across, position_encoding=pe).double()
+            fused = TransformerLM(vocab, dim=32, n_layers=2, n_heads=2, attention=attention,
+                                  attend_across_lines=across, fused_attention=True, position_encoding=pe).double()
+            fused.load_state_dict(written_out.state_dict())  # identical weights
+            loss_a, grads_a = gradients(written_out, seqs, target_mask, chunk_size=B)
+            loss_b, grads_b = gradients(fused, seqs, target_mask, chunk_size=B)
+            d = max_diff(grads_a, grads_b)
+            print(f"4. {pe:5s} {attention:13s} {'across lines' if across else 'doc. masking'}: written-out {loss_a:.10f} | "
+                  f"fused {loss_b:.10f} | grad diff {d:.1e}")
+            assert abs(loss_a - loss_b) < 1e-6 and d < 1e-6
 
 print("OK: packing reproduces the causal LM, LM packing is optimal, the chunk size does not change the gradient, "
       "and fused attention computes the same as the written-out attention")
