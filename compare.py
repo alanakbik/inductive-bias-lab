@@ -154,12 +154,12 @@ def compare_seeds(groups, out_dir, title="", threshold=0.9):
     metrics = list(dict.fromkeys(m for group in runs.values() for final, _, _, _ in group for m in final))
     width = max(len(name) for name in groups) + 2
     lines.append(f"final results, mean [min - max] over seeds ({title})")
-    lines.append("configuration".ljust(width) + "".join(m.rjust(22) for m in metrics))
+    lines.append("configuration".ljust(width) + "".join(m.rjust(28) for m in metrics))
     for name, group in runs.items():
         cells = []
         for m in metrics:
             values = [final[m] for final, _, _, _ in group if m in final]
-            cells.append(f"{sum(values) / len(values):.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(22))
+            cells.append(f"{sum(values) / len(values):.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(28))
         lines.append(name.ljust(width) + "".join(cells))
 
     # how fast: the first evaluation at which each run reaches the threshold,
@@ -298,7 +298,8 @@ def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16
     best = {}
     width = max(len(str(model)) for model in families) + 2
     lines = [f"learning rates: final {select_metric}, mean [min - max] over seeds ({title})",
-             "model".ljust(width) + "lr".rjust(10) + select_metric.rjust(24) + f"   first step with {select_metric} >= {threshold}"]
+             "model".ljust(width) + "lr".rjust(10) + select_metric.rjust(30)
+             + (f"   first step with {select_metric} >= {threshold}" if higher_is_better else "")]
     curves = {}  # model -> one {learning rate: final value} dict per seed
     for model, by_lr in families.items():
         means = {}
@@ -309,12 +310,13 @@ def compare_learning_rates(families, out_dir, title="", select_metric="acc_len16
             means[lr] = sum(values) / len(values)
             for seed_curve, value in zip(curves[model], values):
                 seed_curve[lr] = value
-            steps = []
+            steps = []  # first step reaching the threshold (only for accuracies)
             for _, _, ev, _ in runs:
                 reached = [s for s, v in sorted(ev.get(select_metric, {}).items()) if v >= threshold]
                 steps.append(str(reached[0]) if reached else "-")
             lines.append(str(model).ljust(width) + f"{lr:10g}" +
-                         f"{means[lr]:.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(24) + "   " + " ".join(steps))
+                         f"{means[lr]:.3f} [{min(values):.3f}-{max(values):.3f}]".rjust(30)
+                         + ("   " + " ".join(steps) if higher_is_better else ""))
         best_lr = (max if higher_is_better else min)(means, key=means.get)
         best[model] = (best_lr, by_lr[best_lr])
         lines.append(" " * width + f"-> best learning rate for {model}: {best_lr:g}")

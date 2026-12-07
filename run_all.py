@@ -41,6 +41,7 @@ LRS = [1e-4, 3e-4, 1e-3]                           # every attention type is tri
 SEEDS = [0, 1, 2]                                  # ... and every configuration is trained once per seed
 LOSS_ON = "answers"                                # "all" = language modelling, "answers" = prefix completion
 SELECT_METRIC = "acc_len16"                        # decides the best learning rate per attention type
+                                                   # (text corpora: "valid_ppl", lower is better)
 THRESHOLD = 0.9                                    # for "first step with accuracy >= THRESHOLD"
 NUM_SHARDS = 8                                     # number of parallel processes (only used if SHARD is set)
 
@@ -53,6 +54,8 @@ N_HEADS = 4
 
 # training hyperparameters (identical for all runs, except the learning rate)
 CONTEXT_LENGTH = 127
+WINDOW_START = "line"                              # "line": windows start at a line (tasks); "any": anywhere (text)
+EVAL_CONTEXT_LENGTHS = []                          # text only: perplexity also with longer windows, e.g. [255, 511]
 BATCH_SIZE = 32
 CHUNK_SIZE = {"causal": 32, "bidirectional": 32}  # windows per forward pass: memory only, the results are identical.
                                                    # Lower it (e.g. bidirectional: 4) if the GPU runs out of memory.
@@ -105,6 +108,7 @@ for corpus_name, attention, lr, seed in my_runs:
         out_dir,
         loss_on=LOSS_ON,
         context_length=CONTEXT_LENGTH,
+        window_start=WINDOW_START,
         batch_size=BATCH_SIZE,
         mini_batch_chunk_size=CHUNK_SIZE[attention],
         steps=STEPS,
@@ -118,8 +122,15 @@ for corpus_name, attention, lr, seed in my_runs:
         f.write("metric\tvalue\n")
         for length, lines in corpus.test_sets.items():
             f.write(f"acc_len{length}\t{model.evaluate_accuracy(lines):.4f}\n")
-        if corpus.test_lines:
-            f.write(f"test_ppl\t{model.evaluate_perplexity(corpus.test_lines, CONTEXT_LENGTH):.4f}\n")
+        if corpus.test_lines:  # text: perplexity at the training context length (valid_ppl) and at longer ones
+            for length in [CONTEXT_LENGTH] + EVAL_CONTEXT_LENGTHS:
+                name = "" if length == CONTEXT_LENGTH else f"_ctx{length}"
+                # bidirectional: every window becomes ~length/2 packed rows, so long windows go one at a time
+                batch = 8 if attention == "causal" or length == CONTEXT_LENGTH else 1
+                for split, lines in [("valid", corpus.valid_lines), ("test", corpus.test_lines)]:
+                    if lines:
+                        ppl = model.evaluate_perplexity(lines, length, batch_size=batch)
+                        f.write(f"{split}_ppl{name}\t{ppl:.4f}\n")
 
 # ------------------------------------------------------------------ comparison (only in the single, non-sharded process)
 if SHARD is not None:

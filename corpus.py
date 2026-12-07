@@ -100,15 +100,22 @@ class Corpus:
         self.stoi = {tok: i for i, tok in enumerate(self.vocab)}
         self.train_tokens, self.train_answer_flags, self.train_line_starts = encode_lines(self.train_lines, self.stoi)
 
-    def sample_sequences(self, batch_size, context_length, generator=None):
+    def sample_sequences(self, batch_size, context_length, generator=None, start_anywhere=False):
         """
         batch_size random windows of context_length + 1 tokens from the training stream.
-        Every window starts at the <eol> in front of a line, so it never begins in the middle
-        of an example (every answer in the window has its complete prompt in view).
+        start_anywhere=False: every window starts at the <eol> in front of a line, so it never begins
+            in the middle of an example (every answer in the window has its complete prompt in view).
+            Right for tasks, where a line is one example.
+        start_anywhere=True: a window can start at any token. Right for running text, where lines
+            (paragraphs or articles) are often longer than a window: otherwise only the beginning of
+            every line would ever be trained on.
         Returns tokens and answer flags, both (batch_size, context_length + 1).
         """
-        valid_starts = self.train_line_starts[self.train_line_starts + context_length + 1 <= len(self.train_tokens)]
-        starts = valid_starts[torch.randint(0, len(valid_starts), (batch_size,), generator=generator)]
+        if start_anywhere:
+            starts = torch.randint(0, len(self.train_tokens) - context_length, (batch_size,), generator=generator)
+        else:
+            valid_starts = self.train_line_starts[self.train_line_starts + context_length + 1 <= len(self.train_tokens)]
+            starts = valid_starts[torch.randint(0, len(valid_starts), (batch_size,), generator=generator)]
         window = starts[:, None] + torch.arange(context_length + 1)
         return self.train_tokens[window], self.train_answer_flags[window]
 
