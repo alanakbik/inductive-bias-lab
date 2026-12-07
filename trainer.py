@@ -64,6 +64,7 @@ class Trainer:
         out_dir,
         loss_on="all",              # "all" (language modelling) or "answers" (prefix completion)
         context_length=127,         # n: tokens per training window (odd n -> no padding when packing all targets)
+        window_start="line",        # "line": windows start at a line (tasks); "any": at any token (running text)
         batch_size=32,              # windows per optimizer step
         mini_batch_chunk_size=32,   # windows per forward pass (memory only, see above)
         steps=20000,                # optimizer steps
@@ -81,6 +82,7 @@ class Trainer:
         dtype="float32",            # "bfloat16" = mixed precision (faster on GPUs, slightly different rounding)
     ):
         assert loss_on in ("all", "answers"), loss_on
+        assert window_start in ("line", "any"), window_start
         assert dtype in ("float32", "bfloat16"), dtype
         assert warmup_steps >= 1, "warmup_steps must be at least 1"
         training_parameters = {k: v for k, v in locals().items() if k != "self"}
@@ -129,7 +131,8 @@ class Trainer:
             current_lr = scheduler.get_last_lr()[0]  # the learning rate used in this step
 
             # the same windows and targets for every model (on the CPU; the model moves them to its device)
-            seqs, answer_flags = self.corpus.sample_sequences(batch_size, n, data_rng)  # (B, n+1) each
+            seqs, answer_flags = self.corpus.sample_sequences(batch_size, n, data_rng,  # (B, n+1) each
+                                                              start_anywhere=window_start == "any")
             if loss_on == "all":
                 target_mask = torch.ones(batch_size, n, dtype=torch.bool)           # predict every token
             else:

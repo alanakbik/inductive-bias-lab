@@ -30,6 +30,9 @@ TARGET_PARAMS = None                  # e.g. 1_000_000: choose DIM automatically
 
 # training hyperparameters
 CONTEXT_LENGTH = 127                  # odd -> no padding when the bidirectional LM packs all targets
+WINDOW_START = "line"                 # "line": windows start at a line (tasks); "any": at any token (WikiText)
+EVAL_CONTEXT_LENGTHS = []             # text only: also evaluate perplexity with longer windows, e.g. [255, 511]
+                                      # (positions/distances the model never saw in training)
 BATCH_SIZE = 32                       # windows per optimizer step
 MINI_BATCH_CHUNK_SIZE = 32            # windows per forward pass: memory only, the results are identical.
                                       # Lower it (e.g. to 4 for bidirectional) if the GPU runs out of memory.
@@ -78,6 +81,7 @@ trainer.train(
     OUT_DIR,
     loss_on=LOSS_ON,
     context_length=CONTEXT_LENGTH,
+    window_start=WINDOW_START,
     batch_size=BATCH_SIZE,
     mini_batch_chunk_size=MINI_BATCH_CHUNK_SIZE,
     steps=STEPS,
@@ -95,11 +99,17 @@ trainer.train(
 results = {}
 for length, lines in corpus.test_sets.items():          # tasks: exact match on the full test sets
     results[f"acc_len{length}"] = model.evaluate_accuracy(lines)
-if corpus.test_lines:                                   # text: perplexity on test.txt
-    results["test_ppl"] = model.evaluate_perplexity(corpus.test_lines, context_length=CONTEXT_LENGTH)
+if corpus.test_lines:                                   # text: perplexity on valid.txt and test.txt
+    for length in [CONTEXT_LENGTH] + EVAL_CONTEXT_LENGTHS:
+        name = "" if length == CONTEXT_LENGTH else f"_ctx{length}"     # valid_ppl, valid_ppl_ctx255, ...
+        # bidirectional: every window becomes ~length/2 packed rows, so long windows go one at a time
+        batch = 8 if ATTENTION == "causal" or length == CONTEXT_LENGTH else 1
+        for split, lines in [("valid", corpus.valid_lines), ("test", corpus.test_lines)]:
+            if lines:
+                results[f"{split}_ppl{name}"] = model.evaluate_perplexity(lines, length, batch_size=batch)
 
 with open(os.path.join(OUT_DIR, "final_results.tsv"), "w") as f:
     f.write("metric\tvalue\n")
     for name, value in results.items():
         f.write(f"{name}\t{value:.4f}\n")
-        print(f"{name:12s} {value:.4f}")
+        print(f"{name:20s} {value:.4f}")

@@ -64,9 +64,28 @@ Run folders are named `runs/<corpus>_<attention>_<loss_on>_lr<lr>_seed<seed>`. `
 Missing task data is generated automatically. For WikiText:
 
 ```bash
-python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt
-# experiment.py: CORPUS = "wikitext2", LOSS_ON = "all", ATTEND_ACROSS_LINES = True (or False)
+python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt, one article per line
 ```
+
+and in `experiment.py` or `run_all.py`:
+
+```python
+CORPUS = "wikitext2"                 # run_all.py: CORPORA = ["wikitext2"]
+LOSS_ON = "all"                      # language modelling
+WINDOW_START = "any"                 # articles are much longer than a window: start windows anywhere
+ATTEND_ACROSS_LINES = False          # document masking: a token only sees its own article
+EVAL_CONTEXT_LENGTHS = [255, 511]    # also measure perplexity with windows longer than in training
+SELECT_METRIC = "valid_ppl"          # run_all.py: pick the learning rate by validation perplexity
+TARGET_PARAMS = 10_000_000           # counts the embeddings: with ~33k words, most parameters are embeddings
+```
+
+`final_results.tsv` then has `valid_ppl` / `test_ppl` (at `CONTEXT_LENGTH`) and `valid_ppl_ctx255`, `test_ppl_ctx511`, ...
+**Does perplexity get worse with longer windows?** Longer windows give most tokens more context, so a model that copes
+with the new positions gets *better* perplexity; a model that is thrown off by distances it never saw gets worse.
+Compare causal vs. bidirectional and `"rope"` vs. `"alibi"` (Press et al., 2022, did this experiment on WikiText-103).
+**Compute:** with `LOSS_ON = "all"`, the bidirectional model turns every window into about `CONTEXT_LENGTH / 2` packed
+rows, i.e. ~64x the forward tokens of the causal model at 127. Compare the two on the `forward_tokens` axis, and lower
+`CHUNK_SIZE` for bidirectional (e.g. to 2-4) if the GPU runs out of memory.
 
 Each run folder contains `log.tsv` and `loss.png` (training loss), `eval.tsv` and `eval.png` (evaluation during training:
 task accuracy and/or validation perplexity), `final_results.tsv`, `model.pt` and `training_parameters.json`.
