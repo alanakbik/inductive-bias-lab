@@ -16,12 +16,13 @@ from trainer import Trainer
 
 # ------------------------------------------------------------------ settings
 CORPUS = "recall"                     # a folder in data/ (generated automatically for tasks in tasks.py)
+DOCUMENT_SEPARATOR = "\n"             # "\n": one document per line (tasks); "\n\n": blank line between documents (text)
 ATTENTION = "causal"                  # "causal" or "bidirectional"
 LOSS_ON = "answers"                   # "all" = language modelling, "answers" = prefix completion (tasks only)
 SEED = 0                              # model initialisation and data order
 
 # model hyperparameters
-ATTEND_ACROSS_LINES = False           # False = document masking: attention only within a line (= example)
+ATTEND_ACROSS_LINES = False           # False = document masking: attention only within a document (= example)
 POSITION_ENCODING = "rope"            # "rope" (Llama) or "alibi" (fixed distance penalty on attention scores)
 DIM = 128
 N_LAYERS = 4
@@ -54,7 +55,7 @@ DTYPE = "float32"                     # "bfloat16" = mixed precision on the GPU
 SHOW_BATCH = False                    # print how one short window is processed, then stop
 
 # ------------------------------------------------------------------ data
-corpus = Corpus(f"data/{CORPUS}")
+corpus = Corpus(f"data/{CORPUS}", document_separator=DOCUMENT_SEPARATOR)
 
 # ------------------------------------------------------------------ model
 torch.manual_seed(SEED)               # same seed -> every model of the same size starts from the same weights

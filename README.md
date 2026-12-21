@@ -18,7 +18,7 @@ normalisation, and models of the same size start from identical weights.
 |---|---|---|
 | `ATTENTION` | model | `"causal"` / `"bidirectional"` |
 | `LOSS_ON` | training | `"all"`: **language modelling**, where every token is a target.<br>`"answers"`: **prefix completion**, where only the tokens after `=` are targets and the prompt is input but never predicted |
-| `ATTEND_ACROSS_LINES` | model | `True`: tokens attend to all earlier lines in the window (plain LM over a token stream).<br>`False`: **document masking**, where tokens attend only within their own line and positions restart at every line |
+| `ATTEND_ACROSS_LINES` | model | `True`: tokens attend to all earlier documents in the window (plain LM over a token stream).<br>`False`: **document masking**, where tokens attend only within their own document and positions restart at every document. A document is a line, unless `DOCUMENT_SEPARATOR = "\n\n"` (below) |
 | `POSITION_ENCODING` | model | `"rope"`: rotary embeddings, as in Llama.<br>`"alibi"`: no embedding; every head subtracts a fixed `slope * distance` from its attention scores |
 
 On the synthetic tasks, `LOSS_ON = "answers"` and `ATTEND_ACROSS_LINES = False` are the settings that make the
@@ -64,13 +64,14 @@ Run folders are named `runs/<corpus>_<attention>_<loss_on>_lr<lr>_seed<seed>`. `
 Missing task data is generated automatically. For WikiText:
 
 ```bash
-python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt, one article per line
+python prepare_wikitext.py   # writes data/wikitext2/{train,valid,test}.txt: one paragraph per line, a blank line between articles
 ```
 
 and in `experiment.py` or `run_all.py`:
 
 ```python
 CORPUS = "wikitext2"                 # run_all.py: CORPORA = ["wikitext2"]
+DOCUMENT_SEPARATOR = "\n\n"           # a blank line separates documents: every article is one document
 LOSS_ON = "all"                      # language modelling
 WINDOW_START = "any"                 # articles are much longer than a window: start windows anywhere
 ATTEND_ACROSS_LINES = False          # document masking: a token only sees its own article
@@ -78,6 +79,18 @@ EVAL_CONTEXT_LENGTHS = [255, 511]    # also measure perplexity with windows long
 SELECT_METRIC = "valid_ppl"          # run_all.py: pick the learning rate by validation perplexity
 TARGET_PARAMS = 10_000_000           # counts the embeddings: with ~33k words, most parameters are embeddings
 ```
+
+**Documents and their boundaries.** All documents of a file become one token stream with an `<eol>` token between
+two documents, like GPT-2's `<|endoftext|>`: the model learns where a document ends, and document masking uses it to keep
+documents apart. With `DOCUMENT_SEPARATOR = "\n"` (the default, used by the tasks) every line is a document. With
+`"\n\n"` documents are separated by a blank line, and a line break inside a document becomes the token `<nl>`, so the
+model sees (and can generate) paragraph breaks:
+
+```
+<eol> = Robert Boulter = <nl> Robert Boulter is an English film , television and theatre actor . <nl> ... <eol> = Du Fu = <nl> ...
+```
+
+The WikiText files can also be read with `"\n"`: then every paragraph is a document.
 
 `final_results.tsv` then has `valid_ppl` / `test_ppl` (at `CONTEXT_LENGTH`) and `valid_ppl_ctx255`, `test_ppl_ctx511`, ...
 **Does perplexity get worse with longer windows?** Longer windows give most tokens more context, so a model that copes

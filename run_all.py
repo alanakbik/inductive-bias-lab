@@ -36,6 +36,7 @@ from trainer import Trainer
 
 # ------------------------------------------------------------------ settings
 CORPORA = ["recall", "copy", "parity", "modsum"]
+DOCUMENT_SEPARATOR = "\n"                          # "\n": one document per line (tasks); "\n\n": blank line between documents (text)
 ATTENTIONS = ["causal", "bidirectional"]
 LRS = [1e-4, 3e-4, 1e-3]                           # every attention type is tried with every learning rate ...
 SEEDS = [0, 1, 2]                                  # ... and every configuration is trained once per seed
@@ -46,7 +47,7 @@ THRESHOLD = 0.9                                    # for "first step with accura
 NUM_SHARDS = 8                                     # number of parallel processes (only used if SHARD is set)
 
 # model hyperparameters (identical for all runs)
-ATTEND_ACROSS_LINES = False                        # False = document masking (attention only within a line)
+ATTEND_ACROSS_LINES = False                        # False = document masking (attention only within a document)
 POSITION_ENCODING = "rope"                         # "rope" (Llama) or "alibi" (fixed distance penalty on scores)
 TARGET_PARAMS = 1_000_000
 N_LAYERS = 4
@@ -97,7 +98,7 @@ for corpus_name, attention, lr, seed in my_runs:
         print(f"skipping {out_dir}: already finished")
         continue
     if corpus_name not in corpora:
-        corpora[corpus_name] = Corpus(f"data/{corpus_name}")
+        corpora[corpus_name] = Corpus(f"data/{corpus_name}", document_separator=DOCUMENT_SEPARATOR)
     corpus = corpora[corpus_name]
 
     torch.manual_seed(seed)  # same seed -> causal and bidirectional start from the same weights
